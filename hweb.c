@@ -446,9 +446,16 @@ static void reap(GPid pid, gint st, gpointer d) {
     g_spawn_close_pid(pid);
 }
 
-/* a new hweb window: its own process, from our directory; returns its pid */
-static int spawn(const char *uri, int priv) {
+/* a new hweb window: its own process, from our directory; returns its pid.
+ * REFERER (may be empty) travels in HWEB_REFERER and becomes the Referer of
+ * the new window's first navigation: a click that opens a window is a
+ * continuation of the page, not a typed url â sites that gate a page on its
+ * referrer (time.mk sends a referrer-less article request back to its front
+ * page) see what the click meant. */
+static int spawn(const char *uri, int priv, const char *referer) {
     char *argv[] = {NULL, NULL, NULL, NULL};
+    char **env = g_environ_setenv(g_get_environ(), "HWEB_REFERER",
+                                  referer ? referer : "", TRUE);
     char path[4200];
     GPid pid = 0;
     int i = 0;
@@ -457,11 +464,21 @@ static int spawn(const char *uri, int priv) {
     if (priv)
         argv[i++] = "-p";
     argv[i] = (char *)uri;
-    if (g_spawn_async(NULL, argv, NULL, G_SPAWN_DO_NOT_REAP_CHILD, NULL, NULL,
+    if (g_spawn_async(NULL, argv, env, G_SPAWN_DO_NOT_REAP_CHILD, NULL, NULL,
                       &pid, NULL))
         g_child_watch_add(pid, reap, NULL);
+    g_strfreev(env);
     ev("new %s", uri);
     return (int)pid;
+}
+
+/* the Referer WebKit worked out for a navigation â empty when the page's
+ * referrer policy or rel=noreferrer suppresses it */
+static const char *refererof(WebKitNavigationAction *a) {
+    SoupMessageHeaders *h = webkit_uri_request_get_http_headers(
+        webkit_navigation_action_get_request(a));
+    const char *r = h ? soup_message_headers_get_one(h, "Referer") : NULL;
+    return r ? r : "";
 }
 
 static char *tourl(const char *s) {
@@ -1265,7 +1282,7 @@ static void c_nav(Req *r, Args *a) {
 
 static void c_tab(Req *r, Args *a) {
     char *u = tourl(a->rest), q[4200];
-    int priv = a->argv[0][0] == 'p', pid = spawn(u, priv);
+    int priv = a->argv[0][0] == 'p', pid = spawn(u, priv, "");
     replyf(r, "{\"type\":\"opened\",\"pid\":%d,\"url\":%s,\"private\":%s}", pid,
            jq(q, sizeof q, u), priv ? "true" : "false");
     g_free(u);
@@ -2042,7 +2059,7 @@ static void message(WebKitUserContentManager *m, WebKitJavascriptResult *r,
         if (mode == HINT)
             setmode(NORMAL);
         if (!strncmp(rest, "new ", 4) && rest[4])
-            spawn(rest + 4, 0);
+            spawn(rest + 4, 0, "");
         else if ((!strncmp(rest, "yank ", 5) && rest[5]) ||
                  (!strncmp(rest, "download ", 9) && rest[9]))
             cmd(rest); /* the hint action is the command verb */
@@ -2174,7 +2191,7 @@ static GtkWidget *create(WebKitWebView *v, WebKitNavigationAction *a,
     if (webkit_navigation_action_get_mouse_button(a)) {
         spawn(
             webkit_uri_request_get_uri(webkit_navigation_action_get_request(a)),
-            0);
+            0, "");
         return NULL;
     }
     pv = webkit_web_view_new_with_related_view(v);
@@ -2230,7 +2247,7 @@ static gboolean policy(WebKitWebView *v, WebKitPolicyDecision *d,
              (webkit_navigation_action_get_modifiers(a) & GDK_CONTROL_MASK))) {
             spawn(webkit_uri_request_get_uri(
                       webkit_navigation_action_get_request(a)),
-                  0);
+                  0, refererof(a));
             webkit_policy_decision_ignore(d);
             return TRUE;
         }
@@ -2244,7 +2261,7 @@ static gboolean policy(WebKitWebView *v, WebKitPolicyDecision *d,
         if (webkit_navigation_action_get_mouse_button(a)) {
             spawn(webkit_uri_request_get_uri(
                       webkit_navigation_action_get_request(a)),
-                  0);
+                  0, refererof(a));
             webkit_policy_decision_ignore(d);
             return TRUE;
         }
@@ -2616,7 +2633,17 @@ int main(int argc, char *argv[]) {
     setup();
 
     u = tourl(argc > 1 ? argv[1] : "");
-    webkit_web_view_load_uri(WEBKIT_WEB_VIEW(view), u);
+    /* opened by a click in another window: start the navigation as that
+     * click, Referer and all (see spawn) */
+    if (getenv("HWEB_REFERER") && *getenv("HWEB_REFERER")) {
+        WebKitURIRequest *req = webkit_uri_request_new(u);
+        SoupMessageHeaders *h = webkit_uri_request_get_http_headers(req);
+        if (h)
+            soup_message_headers_replace(h, "Referer", getenv("HWEB_REFERER"));
+        webkit_web_view_load_request(WEBKIT_WEB_VIEW(view), req);
+        g_object_unref(req);
+    } else
+        webkit_web_view_load_uri(WEBKIT_WEB_VIEW(view), u);
     g_free(u);
 
     if (!isatty(0)) {
