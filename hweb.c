@@ -125,8 +125,19 @@ static const char *corejs =
     "l[0].startsWith(t)?'':'none');if(m.length==1&&m[0][0]==t)"
     "{var el=m[0][1];H.cancel();H.act(el);}"
     "else if(!m.length){H.cancel();P('hint none');}};"
-    "H.act=function(el){var a=H.action;"
-    "if(a!='open'){P('hint '+a+' '+(el.href||el.src||''));return;}"
+    "function ref(el){var p=(el.getAttribute&&el.getAttribute"
+    "('referrerpolicy'))||document.referrerPolicy||'',r=' '+"
+    "(el.rel||'').toLowerCase()+' ',o;"
+    "if(p=='no-referrer'||r.indexOf(' noreferrer ')>=0)return'';"
+    "try{o=new URL(el.href||el.src||'',location.href).origin;}"
+    "catch(e){return location.href;}"
+    "if(p=='unsafe-url')return location.href;"
+    "if(p=='same-origin')return o==location.origin?location.href:'';"
+    "if(p=='strict-origin'||p=='origin')return location.origin;"
+    "return o==location.origin?location.href:location.origin;}"
+    "H.act=function(el){var a=H.action,u=el.href||el.src||'';"
+    "if(a=='new'){P('hint new '+u+' '+ref(el));return;}"
+    "if(a!='open'){P('hint '+a+' '+u);return;}"
     "P('hint done');if(ed(el)){el.focus();return;}el.focus();el.click();};"
     "H.cancel=function(){H.labels.forEach(l=>l[2].remove());"
     "H.labels=[];H.typed='';};"
@@ -2058,8 +2069,14 @@ static void message(WebKitUserContentManager *m, WebKitJavascriptResult *r,
         const char *rest = s + 5;
         if (mode == HINT)
             setmode(NORMAL);
-        if (!strncmp(rest, "new ", 4) && rest[4])
-            spawn(rest + 4, 0, "");
+        if (!strncmp(rest, "new ", 4) && rest[4]) {
+            /* url then the referrer the page's own policy allows, so the
+             * new window's first request is the link click it was */
+            char *sp = strchr(rest + 4, ' ');
+            if (sp)
+                *sp = 0;
+            spawn(rest + 4, 0, sp ? sp + 1 : "");
+        }
         else if ((!strncmp(rest, "yank ", 5) && rest[5]) ||
                  (!strncmp(rest, "download ", 9) && rest[9]))
             cmd(rest); /* the hint action is the command verb */
