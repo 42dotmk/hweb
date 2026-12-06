@@ -89,7 +89,7 @@ as `result` events on stdout.
   (`"..."` keeps spaces, `--flag value`, `--flag=value`, boolean flags
   declared per verb in the table), except for the *raw* verbs whose
   argument is the rest of the line verbatim: `open`, `tab`, `private`,
-  `js`, `inject`, `yank`, `download`, `prompt`, `echo`, `find`.
+  `js`, `inject`, `yank`, `prompt`, `echo`, `find`.
   Browser verbs: `open [URL|query]` (this window), `nav URL [--wait]`
   (same, tokenized), `tab`/`private [URL]` (a new window, replies its
   pid), `back`/`forward [--steps N] [--wait]`, `reload`, `reload!`,
@@ -100,11 +100,13 @@ as `result` events on stdout.
   `find`, `findnext`, `findprev`, `insert`, `normal`, `hint
   open|new|yank|download`, `js CODE` (an expression, or a function body
   when it contains `return`; a returned promise is awaited), `inject
-  FILE`, `inspect`, `yank [URL]`, `download [URL]` (to `downloaddir`; the
-  page itself without URL), `prompt TEXT`, `echo`, `title`, `info`,
+  FILE`, `inspect`, `yank [URL]`, `download [URL] [--out PATH] [--wait]`
+  and `downloads [--wait]` (see *Downloads*), `prompt TEXT`, `echo`,
+  `title`, `info`,
   `resize WxH`, `blockupdate` (runs the `blockupdate` shell snippet from
-  `config.h`, which refetches the blocklist, and shows its output). The
-  automation verbs are listed under *Automation*.
+  `config.h`, which refetches the blocklist, and shows its output),
+  `tlsaccept [--wait]` (see *TLS*). The automation verbs are listed under
+  *Automation*.
   Keymap commands expand `%u` (url), `%t` (title), `%c` (clipboard).
 - **Requests and replies** — every command answers exactly once with one
   JSON object, `{"type":"clicked",...}` or `{"type":"error","error":...}`
@@ -125,7 +127,8 @@ as `result` events on stdout.
   started|committed|finished|failed`, `title`, `uri`, `hover`, `js RESULT`,
   `msg TEXT` (from page or injected JS calling
   `webkit.messageHandlers.hweb.postMessage(...)`), `new`, `popup`, `yank`, `inject`,
-  `download started|finished`, `permission media [audio] [video] [display]`
+  `download started|finished|failed PATH [ERROR]`, `tlsaccept HOST`,
+  `permission media [audio] [video] [display]`
   (a granted getUserMedia request), `blocked URL` (a request cancelled by the
   blocklist), `blockupdate OUTPUT`, `result JSON` (the reply to a command
   read from stdin). Newlines and backslashes in a payload are escaped
@@ -216,9 +219,39 @@ as `result` events on stdout.
   same process (`create()` in `hweb.c`: a bare webview, no status bar or
   keymap, closes on `window.close()`), so OAuth popups can reach
   `window.opener`/`postMessage` and hand their result back.
+- **Downloads** — a response whose mime type cannot be shown, a link with
+  a `download` attribute (blob: urls included), `:download`, `<C-s>` (the
+  page itself) and `gD` hints all become WebKit downloads, which
+  `dlstarted()` gives a row in a small ring (`dls[]`, the window's last 32)
+  and saves under the server's suggested name into `downloaddir`, never
+  overwriting: a taken name becomes `name (1).ext`. Progress shows in the
+  status bar (`↓ name 42%`, then `saved name`, or `download failed: ...`),
+  and on stdout as `download started|finished|failed PATH`. For scripts:
+  `download [URL] [--out PATH] [--wait]` — `--out` names the file (a
+  directory, or a path ending in `/`, keeps the suggested name; a file
+  path is overwritten; `hwebc` makes a relative one absolute) and `--wait`
+  holds the reply until the file is complete (`{"type":"downloaded",
+  "url","path","size"}`, or an error reply); without it the reply is
+  `{"type":"download","url"}` at once. `downloads [--wait]` lists the
+  ring (`url`, `path`, `size`, `state` active/done/failed, `error`) and
+  with `--wait` answers once nothing is active and no load is under way —
+  a click's navigation may still turn into a download — so `click ...`
+  then `downloads --wait` collects what the click started (the reply's
+  last row). A navigation that turned into a download is not a `load
+  failed`: a held `--wait` on the click gets `"loaded":false,
+  "download":true`. `w.download(url, out=, wait=)` and `w.downloads()`
+  from Python.
 - **State** lives in `$XDG_DATA_HOME/hweb` (cookies.sqlite, storage,
   history) and `$XDG_CACHE_HOME/hweb`; third-party cookies are refused.
-  Downloads go to `downloaddir` when a response's mime type cannot be shown.
+- **Local files** — a `file:` `.html`/`.htm` whose root is `<html
+  xmlns="http://www.w3.org/1999/xhtml">` (mail templates, MJML output) is
+  sniffed as `application/xhtml+xml` by GLib, which WebKit would parse as
+  XML — and die on the first unclosed `<meta>`. `policy()` refuses that
+  response for the main frame and `loadfailed()` loads the file's text as
+  html in its place (`webkit_web_view_load_alternate_html` from inside the
+  handler, so the page keeps its history entry: back/forward/reload work),
+  as every other browser reads local files by their extension. The
+  `substpend` states hide the refused load's own events.
 - **Profiles** — `hweb -P DIR [URL]` (or `HWEB_PROFILE=DIR`) keeps all of
   that state in `DIR` instead (cache under `DIR/cache`), so two windows in
   different directories are two separate browsers: their own cookies,
@@ -227,6 +260,31 @@ as `result` events on stdout.
   profile, shows `[basename]` in the status bar, and `info` reports
   `profile` (empty for the default). `-p` and `-P` combine.
   `hweb.Window.open(url, profile=DIR)` from Python.
+- **TLS** — a page whose certificate WebKit refuses (self-signed, expired,
+  wrong host) fails to load with `Unacceptable TLS certificate`. Hosts in
+  `tlstrust[]` (`config.h`: localhost and the loopback addresses; a name
+  covers its subdomains) are trusted without asking: `tlsfailed()` allows
+  the certificate for the host and loads again (`tlsaccept HOST` event,
+  no `load failed`). For any other host the status bar asks `trust HOST?
+  [y/n]` (`askcmd`, answered by the next key in normal mode; anything but
+  `y` dismisses it); `y` — or `:tlsaccept` / `hwebc tlsaccept [--wait]`
+  from a script — allows it (`webkit_web_context_allow_tls_certificate_for_host`),
+  appends the host to `<data>/tlstrust` (one host per line, like history;
+  remove the line to forget it) and loads the page again. Every later
+  window of the profile reads that file, so a trusted host is never asked
+  again, whatever certificate it presents next time. Private windows
+  trust for the process only. There is no blanket ignore.
+- **Bare hosts** — `tourl()` turns `host`, `host:port`, `localhost:3000`
+  into `https://...` (a word with a dot or `localhost`; anything else is a
+  search). The guess is remembered (`guessed`, set by `tourlhere()` for
+  loads in this window: `open`, `nav`, the command line) and when that
+  load fails without reaching an https server — connection refused, a
+  plain-http server failing the handshake — `loadfailed()` loads the same
+  address as `http://` instead (`no https: URL` in the status bar; the
+  failed load's own `load finished` is swallowed by `downgrading`, so a
+  `--wait` answers with the http load). A refused certificate is a real
+  https server and goes through the TLS question above; a name that does
+  not resolve is not retried; an explicit `https://` is never downgraded.
 - **Private browsing** — `hweb -p [URL]`, `HWEB_PRIVATE=1 hweb`, the
   `private [URL]` command, or super+shift+b (`<D-B>` in `keys[]`; `<D-x>`
   is the super/cmd chord token, case kept so shift matters):

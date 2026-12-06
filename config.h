@@ -10,6 +10,16 @@ static const struct header {
 };
 static const char *languages[] = {"en-US", "en",
                                   NULL}; /* navigator.languages */
+/* the User-Agent (and navigator.userAgent). WebKitGTK's own value names a
+ * Safari version that does not exist ("Version/60.5"), which some sites'
+ * APIs reject (LinkedIn Sales Navigator revokes the session on the first
+ * XHR); a Chrome string makes sites reach for Chrome-only APIs
+ * (navigator.userAgentData, client hints) that WebKit lacks; a current
+ * Firefox is supported everywhere and asks for neither. Sites may bind a
+ * session to the identity it was created under — log in again after
+ * changing this. Empty keeps WebKit's default. */
+static const char *useragent =
+    "Mozilla/5.0 (X11; Linux x86_64; rv:130.0) Gecko/20100101 Firefox/130.0";
 
 /* ad/tracker blocking: every request to a host listed in this file, or to
  * a subdomain of one, is cancelled by the extension before it is sent
@@ -25,6 +35,13 @@ static const char *blockupdate =
     "curl -sSf -o \"$1\" "
     "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts "
     "&& echo \"$(grep -c . \"$1\") lines\"";
+
+/* hosts whose refused certificate (self-signed, expired, wrong name) is
+ * trusted without asking; any other host gets a y/n question in the
+ * status bar and, on y, is appended to <data>/tlstrust (one host per
+ * line, like history). A name matches itself and its subdomains
+ * (app.localhost) */
+static const char *tlstrust[] = {"localhost", "127.0.0.1", "::1"};
 
 /* window title, so windows are searchable by page title and url in
  * hmenu/hws: %s = page title, second %s = url */
@@ -46,6 +63,8 @@ static const char *dumpdir = "~/.local/share/hweb/dumps";
  * matching lines best first; hweb drops repeated urls */
 static const char *histfilter = "tac \"$1\" | fzf --filter \"$2\"";
 static unsigned compmax = 10; /* completion rows shown at once */
+/* rows `:help` shows above the entry; the rest is in `hweb -h` */
+static unsigned helplines = 30;
 
 static const char *hintchars = "asdfghjkl"; /* labels for f/F hints */
 static double zoomstep = 0.1;
@@ -107,7 +126,7 @@ static const struct key {
     {"i", "insert"},
     {":", "prompt :"},
     {"yy", "yank"},
-    {"<C-s>", "download %u"},
+    {"<C-s>", "download"}, /* the page itself */
     {"p", "open %c"},
     {"P", "tab %c"},
     {"+", "zoom +"},

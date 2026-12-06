@@ -29,9 +29,8 @@
 
 /* verbs whose argument is the rest of the line, unquoted (kept in step
  * with the "raw" verbs in hweb.c) */
-static const char *rawverbs[] = {"open",   "tab",  "private",  "js",
-                                 "inject", "yank", "download", "prompt",
-                                 "echo",   "find", NULL};
+static const char *rawverbs[] = {"open", "tab",    "private", "js",   "inject",
+                                 "yank", "prompt", "echo",    "find", NULL};
 static double timeout = 60;
 
 static void msleep(int ms) {
@@ -207,7 +206,8 @@ static void buildline(char *line, size_t n, int argc, char **argv) {
         if (raw)
             snprintf(tok, sizeof tok, "%s", argv[i]);
         else if (i > 1 && !strcmp(argv[i - 1], "--out") && argv[i][0] != '/' &&
-                 (!strcmp(argv[0], "screenshot") || !strcmp(argv[0], "dump")) &&
+                 (!strcmp(argv[0], "screenshot") || !strcmp(argv[0], "dump") ||
+                  !strcmp(argv[0], "download")) &&
                  getcwd(cwd, sizeof cwd)) {
             /* hweb's cwd is not ours: output paths become absolute */
             snprintf(abs, sizeof abs, "%s/%s", cwd, argv[i]);
@@ -279,12 +279,23 @@ static int spawnhweb(int argc, char **argv) {
     return 0;
 }
 
-static void usage(void) {
+/* --help/-h: the client's own synopsis (the command language is hweb's,
+ * `hweb -h`); a usage error exits 2 */
+static void usage(int status) {
+    FILE *f = status ? stderr : stdout;
     fputs("usage: hwebc [--win PID] [--timeout S] VERB [ARGS...]\n"
-          "       hwebc windows\n"
-          "       hwebc [--win PID] < script\n",
-          stderr);
-    exit(2);
+          "       hwebc windows                list windows (their info)\n"
+          "       hwebc [--win PID] < script   one command per line\n"
+          "\n"
+          "VERB ... is hweb's command language: `hweb -h`, or :help in a\n"
+          "window, lists it (open, nav, back, click, type, js, dump,\n"
+          "screenshot, mouse-*, key, ...). --win PID (or $HWEB_WIN) picks\n"
+          "the window, default the focused one, else the most recently\n"
+          "focused; --timeout S the reply wait (default 60). `hwebc open\n"
+          "URL` starts hweb when no window is running. Exit status 0 ok,\n"
+          "1 error reply, 2 usage or no window, 3 unreachable.\n",
+          f);
+    exit(status);
 }
 
 int main(int argc, char **argv) {
@@ -300,7 +311,7 @@ int main(int argc, char **argv) {
             timeout = atof(argv[2]);
             argv += 2, argc -= 2;
         } else if (!strcmp(argv[1], "--help")) {
-            usage();
+            usage(0);
         } else
             break;
     }
@@ -309,10 +320,10 @@ int main(int argc, char **argv) {
             puts("hwebc " HWEB_VERSION);
             return 0;
         }
-        usage();
+        usage(0);
     }
     if (want && (!isnum(want) || !*want))
-        usage();
+        usage(2);
 
     if (argc > 1 && !strcmp(argv[1], "windows")) {
         n = windows(pids, 256);
@@ -322,7 +333,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (argc == 1 && isatty(0))
-        usage();
+        usage(2);
 
     pid = pickwin(want);
     if (!pid) {

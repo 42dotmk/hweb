@@ -26,8 +26,8 @@ import time
 __all__ = ["Window", "windows", "Error", "Unreachable", "quote"]
 
 # verbs whose argument is the rest of the line, unquoted (as in hweb.c)
-RAW = {"open", "tab", "private", "js", "inject", "yank", "download", "prompt",
-       "echo", "find"}
+RAW = {"open", "tab", "private", "js", "inject", "yank", "prompt", "echo",
+       "find"}
 
 
 class Error(Exception):
@@ -320,6 +320,22 @@ class Window:
     def html(self):
         """the live DOM as a string"""
         return self.dump(stdout=True)["html"]
+
+    def download(self, url=None, out=None, wait=True):
+        """save url (the page itself without one) under the server's name
+        into downloaddir, or to out (a directory keeps the name, a file
+        path is overwritten). With wait the reply is the finished file:
+        "path" and "size"; a failed download raises Error."""
+        out = None if out is None else (
+            _abs(out) + "/" if out.endswith("/") else _abs(out))
+        return self.cmd("download", *([url] if url else []), out=out, wait=wait)
+
+    def downloads(self, wait=True):
+        """this window's downloads, oldest first: url, path, size, state
+        (active/done/failed). With wait the reply comes once none is
+        active any more, so click(...) then downloads() collects what the
+        click started."""
+        return self.cmd("downloads", wait=wait)
 
     def screenshot(self, out=None, format="png", quality=85, rect=None,
                    selector=None, text=None, full=False):

@@ -39,6 +39,38 @@ static int private; /* HWEB_PRIVATE: ephemeral storage, no history writes */
 /* HWEB_PROFILE: the data directory (cookies, storage, history; cache under
  * it) — -P DIR; empty means the default $XDG_DATA_HOME/hweb */
 static char profile[4096];
+static WebKitWebContext *webctx;
+/* tls: the certificate of the last load that failed with tls errors, for
+ * :tlsaccept; hosts accepted earlier are the lines of <data>/tlstrust */
+static GTlsCertificate *badcert;
+static char badhost[256], baduri[4096], tlsfile[4200];
+static GPtrArray *trusted;
+/* a y/n question in the status bar: the command y runs */
+static char askcmd[64];
+/* a local .html file GLib sniffed as xhtml, being served as html instead
+ * (see policy): 1 = its response was refused, the load-failed that follows
+ * loads the file's text; 2 = that load is under way, the refused load's own
+ * finished (and the duplicate started) are not reported */
+static char subst[4096];
+static int substpend;
+/* the https:// url tourl() guessed for a bare host, while it loads: when
+ * nothing speaks https there, loadfailed() tries http:// instead */
+static char guessed[4096];
+/* the https load just failed and http:// is about to load: the failed
+ * load's own finished is not reported (and does not answer a --wait) */
+static int downgrading;
+/* the downloads of this window, what `downloads` lists and what a --wait
+ * waits for. A row keeps its download's id on the WebKitDownload
+ * ("dlid"); the table is a ring, the oldest row goes when it is full */
+enum { DL_ACTIVE, DL_DONE, DL_FAILED };
+typedef struct {
+    int id, state, pct; /* pct: the last percent the status bar showed */
+    guint64 size;
+    char url[4096], path[4096], error[256];
+    struct req *req; /* download --wait: replied when this one ends */
+} Download;
+static Download dls[32];
+static int ndls; /* downloads so far; the row of id is dls[id % 32] */
 static char pending[64];
 static int inspecting;
 static char *hoveruri;
@@ -57,7 +89,7 @@ static gint64 lastactive; /* when the window last had focus (us) */
  * prompt: errors show in the status bar). Async work (js, snapshots, a
  * --wait for navigation) finishes the request later. */
 enum { SINK_NONE = -2, SINK_STDOUT = -1 };
-typedef struct {
+typedef struct req {
     int used, fd;
     int wait;    /* --wait: hold the reply for a navigation */
     int loading; /* a load started after the action */
@@ -80,75 +112,77 @@ typedef void cmdfn(Req *r, Args *a);
 struct command {
     const char *name;
     cmdfn *fn;
-    const char *bools; /* flags that take no value */
+    const char *bools;   /* flags that take no value */
+    const char *summary; /* one line: the `help` verb, `hweb -h`, completion */
 };
 
 /* internal scripts, isolated world "hweb": insert-mode tracking and the
  * hint machinery. Messages come back through webkit.messageHandlers.hweb. */
-static const char *corejs =
-    "(function(){"
-    "var P=s=>window.webkit.messageHandlers.hweb.postMessage(s);"
-    "function ed(e){return e&&(e.isContentEditable||"
-    "(/^(INPUT|TEXTAREA|SELECT)$/.test(e.tagName)&&"
-    "!/^(button|checkbox|radio|submit|reset|file|image|range|color)$/i"
-    ".test(e.type)));}"
-    "document.addEventListener('focusin',e=>{if(ed(e.target))P('mode "
-    "insert');},true);"
-    "document.addEventListener('focusout',e=>{if(ed(e.target))P('mode "
-    "normal');},true);"
-    "var H=window.__hweb={labels:[],typed:'',action:''};"
-    "H.blur=()=>{document.activeElement&&document.activeElement.blur();};"
-    "function vis(el){var r=el.getBoundingClientRect();"
-    "if(r.width<=0||r.height<=0||r.bottom<0||r.right<0||r.top>innerHeight"
-    "||r.left>innerWidth)return null;var s=getComputedStyle(el);"
-    "if(s.visibility=='hidden'||s.display=='none'||s.opacity=='0')"
-    "return null;return r;}"
-    "H.start=function(chars,action){H.cancel();H.action=action;"
-    "var els=[];document.querySelectorAll('a[href],button,input,select,"
-    "textarea,summary,label,[onclick],[role=button],[role=link],"
-    "[role=menuitem],[role=tab],[contenteditable],[tabindex]:not([tabindex"
-    "=\"-1\"])').forEach(e=>{var r=vis(e);if(r)els.push([e,r]);});"
-    "if(!els.length){P('hint none');return;}"
-    "var n=chars.length,len=Math.max(1,Math.ceil(Math.log(els.length)/"
-    "Math.log(n)));els.forEach((er,i)=>{var s='',k=i;"
-    "for(var j=0;j<len;j++){s=chars[k%n]+s;k=Math.floor(k/n);}"
-    "var d=document.createElement('div');d.textContent=s.toUpperCase();"
-    "d.style.cssText='position:fixed;left:'+Math.max(0,er[1].left-2)+"
-    "'px;top:'+Math.max(0,er[1].top-2)+'px;z-index:2147483647;"
-    "background:#7aa2f7;color:#1a1b26;font:bold 12px monospace;"
-    "padding:1px 3px;border-radius:2px;line-height:1;';"
-    "document.documentElement.appendChild(d);H.labels.push([s,er[0],d]);});"
-    "};"
-    "H.key=function(ch){if(ch=='\\b')H.typed=H.typed.slice(0,-1);"
-    "else H.typed+=ch;var t=H.typed,m=H.labels.filter(l=>l[0]"
-    ".startsWith(t));H.labels.forEach(l=>l[2].style.display="
-    "l[0].startsWith(t)?'':'none');if(m.length==1&&m[0][0]==t)"
-    "{var el=m[0][1];H.cancel();H.act(el);}"
-    "else if(!m.length){H.cancel();P('hint none');}};"
-    "function ref(el){var p=(el.getAttribute&&el.getAttribute"
-    "('referrerpolicy'))||document.referrerPolicy||'',r=' '+"
-    "(el.rel||'').toLowerCase()+' ',o;"
-    "if(p=='no-referrer'||r.indexOf(' noreferrer ')>=0)return'';"
-    "try{o=new URL(el.href||el.src||'',location.href).origin;}"
-    "catch(e){return location.href;}"
-    "if(p=='unsafe-url')return location.href;"
-    "if(p=='same-origin')return o==location.origin?location.href:'';"
-    "if(p=='strict-origin'||p=='origin')return location.origin;"
-    "return o==location.origin?location.href:location.origin;}"
-    "H.act=function(el){var a=H.action,u=el.href||el.src||'';"
-    "if(a=='new'){P('hint new '+u+' '+ref(el));return;}"
-    "if(a!='open'){P('hint '+a+' '+u);return;}"
-    "P('hint done');if(ed(el)){el.focus();return;}el.focus();el.click();};"
-    "H.cancel=function(){H.labels.forEach(l=>l[2].remove());"
-    "H.labels=[];H.typed='';};"
-    "H.vis=vis;H.ed=ed;"
-    "})();";
+static const char *corejs = "(function(){"
+                            "var P=s=>window.webkit.messageHandlers.hweb.postMessage(s);"
+                            "function ed(e){return e&&(e.isContentEditable||"
+                            "(/^(INPUT|TEXTAREA|SELECT)$/.test(e.tagName)&&"
+                            "!/^(button|checkbox|radio|submit|reset|file|image|range|color)$/i"
+                            ".test(e.type)));}"
+                            "document.addEventListener('focusin',e=>{if(ed(e.target))P('mode "
+                            "insert');},true);"
+                            "document.addEventListener('focusout',e=>{if(ed(e.target))P('mode "
+                            "normal');},true);"
+                            "var H=window.__hweb={labels:[],typed:'',action:''};"
+                            "H.blur=()=>{document.activeElement&&document.activeElement.blur();};"
+                            "function vis(el){var r=el.getBoundingClientRect();"
+                            "if(r.width<=0||r.height<=0||r.bottom<0||r.right<0||r.top>innerHeight"
+                            "||r.left>innerWidth)return null;var s=getComputedStyle(el);"
+                            "if(s.visibility=='hidden'||s.display=='none'||s.opacity=='0')"
+                            "return null;return r;}"
+                            "H.start=function(chars,action){H.cancel();H.action=action;"
+                            "var els=[];document.querySelectorAll('a[href],button,input,select,"
+                            "textarea,summary,label,[onclick],[role=button],[role=link],"
+                            "[role=menuitem],[role=tab],[contenteditable],[tabindex]:not([tabindex"
+                            "=\"-1\"])').forEach(e=>{var r=vis(e);if(r)els.push([e,r]);});"
+                            "if(!els.length){P('hint none');return;}"
+                            "var n=chars.length,len=Math.max(1,Math.ceil(Math.log(els.length)/"
+                            "Math.log(n)));els.forEach((er,i)=>{var s='',k=i;"
+                            "for(var j=0;j<len;j++){s=chars[k%n]+s;k=Math.floor(k/n);}"
+                            "var d=document.createElement('div');d.textContent=s.toUpperCase();"
+                            "d.style.cssText='position:fixed;left:'+Math.max(0,er[1].left-2)+"
+                            "'px;top:'+Math.max(0,er[1].top-2)+'px;z-index:2147483647;"
+                            "background:#7aa2f7;color:#1a1b26;font:bold 12px monospace;"
+                            "padding:1px 3px;border-radius:2px;line-height:1;';"
+                            "document.documentElement.appendChild(d);H.labels.push([s,er[0],d]);});"
+                            "};"
+                            "H.key=function(ch){if(ch=='\\b')H.typed=H.typed.slice(0,-1);"
+                            "else H.typed+=ch;var t=H.typed,m=H.labels.filter(l=>l[0]"
+                            ".startsWith(t));H.labels.forEach(l=>l[2].style.display="
+                            "l[0].startsWith(t)?'':'none');if(m.length==1&&m[0][0]==t)"
+                            "{var el=m[0][1];H.cancel();H.act(el);}"
+                            "else if(!m.length){H.cancel();P('hint none');}};"
+                            "function ref(el){var p=(el.getAttribute&&el.getAttribute"
+                            "('referrerpolicy'))||document.referrerPolicy||'',r=' '+"
+                            "(el.rel||'').toLowerCase()+' ',o;"
+                            "if(p=='no-referrer'||r.indexOf(' noreferrer ')>=0)return'';"
+                            "try{o=new URL(el.href||el.src||'',location.href).origin;}"
+                            "catch(e){return location.href;}"
+                            "if(p=='unsafe-url')return location.href;"
+                            "if(p=='same-origin')return o==location.origin?location.href:'';"
+                            "if(p=='strict-origin'||p=='origin')return location.origin;"
+                            "return o==location.origin?location.href:location.origin;}"
+                            "H.act=function(el){var a=H.action,u=el.href||el.src||'';"
+                            "if(a=='new'){P('hint new '+u+' '+ref(el));return;}"
+                            "if(a!='open'){P('hint '+a+' '+u);return;}"
+                            "P('hint done');if(ed(el)){el.focus();return;}el.focus();el.click();};"
+                            "H.cancel=function(){H.labels.forEach(l=>l[2].remove());"
+                            "H.labels=[];H.typed='';};"
+                            "H.vis=vis;H.ed=ed;"
+                            "})();";
 /* the automation library (auto.js), embedded by the makefile */
 #include "auto.h"
 
 static void cmd(const char *line);
 static void cmdreq(Req *r, const char *line);
 static void setstatus(const char *msg);
+static int tlstrusted(const char *host);
+static void c_help(Req *r, Args *a);
 
 /* one event per line on stdout. Newlines and backslashes in the payload
  * are escaped (\n, \\) so a multi-line js result stays one line;
@@ -278,12 +312,8 @@ static void ok(Req *r) { reply(r, "{\"type\":\"ok\"}"); }
 static void replywait(Req *r, int loaded, const char *extra) {
     GString *g = g_string_new(r->json);
     char u[4096], ins[4400];
-    snprintf(
-        ins, sizeof ins, "\"loaded\":%s,%s%s%s%s", loaded ? "true" : "false",
-        extra, loaded ? "\"url\":" : "",
-        loaded ? jq(u, sizeof u, webkit_web_view_get_uri(WEBKIT_WEB_VIEW(view)))
-               : "",
-        loaded ? "," : "");
+    snprintf(ins, sizeof ins, "\"loaded\":%s,%s%s%s%s", loaded ? "true" : "false", extra, loaded ? "\"url\":" : "",
+             loaded ? jq(u, sizeof u, webkit_web_view_get_uri(WEBKIT_WEB_VIEW(view))) : "", loaded ? "," : "");
     if (g->len >= 2 && g->str[1] == '}')
         ins[strlen(ins) - 1] = 0; /* no trailing comma into an empty object */
     g_string_insert(g, 1, ins);
@@ -340,22 +370,15 @@ static char *expandhome(const char *p) {
 }
 
 static void setstatus(const char *msg) {
-    gtk_label_set_text(GTK_LABEL(urllbl),
-                       msg ? msg
-                       : hoveruri
-                           ? hoveruri
-                           : webkit_web_view_get_uri(WEBKIT_WEB_VIEW(view)));
+    gtk_label_set_text(GTK_LABEL(urllbl), msg ? msg : hoveruri ? hoveruri : webkit_web_view_get_uri(WEBKIT_WEB_VIEW(view)));
 }
 
 static void updatemode(void) {
     char buf[256];
     const char *name = strrchr(profile, '/');
     name = name ? name + 1 : profile;
-    snprintf(buf, sizeof buf, "%s%.64s%s%s%s%s%s", *name ? "[" : "", name,
-             *name ? "] " : "", private ? "[private] " : "",
-             mode == NORMAL ? "" : "-- ",
-             mode == NORMAL ? pending : modename[mode],
-             mode == NORMAL ? "" : " --");
+    snprintf(buf, sizeof buf, "%s%.64s%s%s%s%s%s", *name ? "[" : "", name, *name ? "] " : "", private ? "[private] " : "", mode == NORMAL ? "" : "-- ",
+             mode == NORMAL ? pending : modename[mode], mode == NORMAL ? "" : " --");
     gtk_label_set_text(GTK_LABEL(modelbl), buf);
 }
 
@@ -383,8 +406,7 @@ static void jsreport(Req *r, JSCValue *v, GError *err);
 
 static void jsdone(GObject *o, GAsyncResult *res, gpointer p) {
     GError *err = NULL;
-    JSCValue *v = webkit_web_view_evaluate_javascript_finish(WEBKIT_WEB_VIEW(o),
-                                                             res, &err);
+    JSCValue *v = webkit_web_view_evaluate_javascript_finish(WEBKIT_WEB_VIEW(o), res, &err);
     jsreport(p, v, err);
 }
 
@@ -411,8 +433,7 @@ static void jsreport(Req *r, JSCValue *v, GError *err) {
             g_free(str);
         }
     } else if (r) {
-        char *str = jsc_value_is_undefined(v) ? g_strdup("undefined")
-                                              : jsc_value_to_string(v);
+        char *str = jsc_value_is_undefined(v) ? g_strdup("undefined") : jsc_value_to_string(v);
         ev("js %s", str);
         g_free(str);
         reqfree(r);
@@ -422,8 +443,7 @@ static void jsreport(Req *r, JSCValue *v, GError *err) {
 
 static void jsfndone(GObject *o, GAsyncResult *res, gpointer p) {
     GError *err = NULL;
-    JSCValue *v = webkit_web_view_call_async_javascript_function_finish(
-        WEBKIT_WEB_VIEW(o), res, &err);
+    JSCValue *v = webkit_web_view_call_async_javascript_function_finish(WEBKIT_WEB_VIEW(o), res, &err);
     jsreport(p, v, err);
 }
 
@@ -433,8 +453,7 @@ static void js(const char *world, Req *r, const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
-    webkit_web_view_evaluate_javascript(WEBKIT_WEB_VIEW(view), buf, -1, world,
-                                        NULL, NULL, jsdone, r);
+    webkit_web_view_evaluate_javascript(WEBKIT_WEB_VIEW(view), buf, -1, world, NULL, NULL, jsdone, r);
 }
 
 /* JS string literal from arbitrary text */
@@ -460,13 +479,12 @@ static void reap(GPid pid, gint st, gpointer d) {
 /* a new hweb window: its own process, from our directory; returns its pid.
  * REFERER (may be empty) travels in HWEB_REFERER and becomes the Referer of
  * the new window's first navigation: a click that opens a window is a
- * continuation of the page, not a typed url â sites that gate a page on its
+ * continuation of the page, not a typed url — sites that gate a page on its
  * referrer (time.mk sends a referrer-less article request back to its front
  * page) see what the click meant. */
 static int spawn(const char *uri, int priv, const char *referer) {
     char *argv[] = {NULL, NULL, NULL, NULL};
-    char **env = g_environ_setenv(g_get_environ(), "HWEB_REFERER",
-                                  referer ? referer : "", TRUE);
+    char **env = g_environ_setenv(g_get_environ(), "HWEB_REFERER", referer ? referer : "", TRUE);
     char path[4200];
     GPid pid = 0;
     int i = 0;
@@ -475,19 +493,17 @@ static int spawn(const char *uri, int priv, const char *referer) {
     if (priv)
         argv[i++] = "-p";
     argv[i] = (char *)uri;
-    if (g_spawn_async(NULL, argv, env, G_SPAWN_DO_NOT_REAP_CHILD, NULL, NULL,
-                      &pid, NULL))
+    if (g_spawn_async(NULL, argv, env, G_SPAWN_DO_NOT_REAP_CHILD, NULL, NULL, &pid, NULL))
         g_child_watch_add(pid, reap, NULL);
     g_strfreev(env);
     ev("new %s", uri);
     return (int)pid;
 }
 
-/* the Referer WebKit worked out for a navigation â empty when the page's
+/* the Referer WebKit worked out for a navigation — empty when the page's
  * referrer policy or rel=noreferrer suppresses it */
 static const char *refererof(WebKitNavigationAction *a) {
-    SoupMessageHeaders *h = webkit_uri_request_get_http_headers(
-        webkit_navigation_action_get_request(a));
+    SoupMessageHeaders *h = webkit_uri_request_get_http_headers(webkit_navigation_action_get_request(a));
     const char *r = h ? soup_message_headers_get_one(h, "Referer") : NULL;
     return r ? r : "";
 }
@@ -496,8 +512,7 @@ static char *tourl(const char *s) {
     char *q;
     if (!*s)
         return g_strdup(homepage);
-    if (strstr(s, "://") || !strncmp(s, "about:", 6) ||
-        !strncmp(s, "data:", 5) || !strncmp(s, "javascript:", 11))
+    if (strstr(s, "://") || !strncmp(s, "about:", 6) || !strncmp(s, "data:", 5) || !strncmp(s, "javascript:", 11))
         return g_strdup(s);
     if (*s == '/' || *s == '~' || !strncmp(s, "./", 2)) {
         char *p = expandhome(s), *abs = g_canonicalize_filename(p, NULL);
@@ -513,6 +528,14 @@ static char *tourl(const char *s) {
     return (char *)s;
 }
 
+/* tourl for a load in this window: remembers the https:// it guessed for a
+ * bare host, so loadfailed() can fall back to http:// */
+static char *tourlhere(const char *s) {
+    char *u = tourl(s);
+    snprintf(guessed, sizeof guessed, "%s", !strstr(s, "://") && !strncmp(u, "https://", 8) ? u : "");
+    return u;
+}
+
 static void inject(const char *file, int now) {
     char *p = expandhome(file), *src = NULL;
     if (!g_file_get_contents(p, &src, NULL, NULL)) {
@@ -520,9 +543,7 @@ static void inject(const char *file, int now) {
         g_free(p);
         return;
     }
-    WebKitUserScript *us = webkit_user_script_new(
-        src, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
-        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, NULL, NULL);
+    WebKitUserScript *us = webkit_user_script_new(src, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, NULL, NULL);
     webkit_user_content_manager_add_script(ucm, us);
     webkit_user_script_unref(us);
     if (now)
@@ -545,9 +566,7 @@ static void compshow(void) {
     guint i, from = compidx - compidx % compmax;
     for (i = from; i < compdisps->len && i < from + compmax; i++) {
         char *e = g_markup_escape_text(g_ptr_array_index(compdisps, i), -1);
-        g_string_append_printf(m, "%s%s%s%s", i > from ? "\n" : "",
-                               i == compidx ? "<b>&gt; " : "  ", e,
-                               i == compidx ? "</b>" : "");
+        g_string_append_printf(m, "%s%s%s%s", i > from ? "\n" : "", i == compidx ? "<b>&gt; " : "  ", e, i == compidx ? "</b>" : "");
         g_free(e);
     }
     gtk_label_set_markup(GTK_LABEL(complbl), m->str);
@@ -582,16 +601,12 @@ static void unprompt(void) {
 }
 
 static void find(const char *text, guint32 extra) {
-    WebKitFindController *fc =
-        webkit_web_view_get_find_controller(WEBKIT_WEB_VIEW(view));
+    WebKitFindController *fc = webkit_web_view_get_find_controller(WEBKIT_WEB_VIEW(view));
     if (!*text) {
         webkit_find_controller_search_finish(fc);
         return;
     }
-    webkit_find_controller_search(fc, text,
-                                  WEBKIT_FIND_OPTIONS_CASE_INSENSITIVE |
-                                      WEBKIT_FIND_OPTIONS_WRAP_AROUND | extra,
-                                  G_MAXUINT);
+    webkit_find_controller_search(fc, text, WEBKIT_FIND_OPTIONS_CASE_INSENSITIVE | WEBKIT_FIND_OPTIONS_WRAP_AROUND | extra, G_MAXUINT);
 }
 
 #define V WEBKIT_WEB_VIEW(view)
@@ -608,8 +623,7 @@ static void argsjson(Args *a, char *out, size_t n) {
                 i++; /* its value */
             continue;
         }
-        g_string_append_printf(g, "%s%s", first ? "" : ",",
-                               jq(q, sizeof q, a->argv[i]));
+        g_string_append_printf(g, "%s%s", first ? "" : ",", jq(q, sizeof q, a->argv[i]));
         first = 0;
     }
     g_string_append_c(g, ']');
@@ -620,8 +634,7 @@ static void argsjson(Args *a, char *out, size_t n) {
         snprintf(name, sizeof name, "%s", a->argv[i] + 2);
         if ((eq = strchr(name, '='))) {
             *eq = 0;
-            g_string_append_printf(g, ",%s:%s", jq(q, sizeof q, name),
-                                   jq(q, sizeof q, eq + 1));
+            g_string_append_printf(g, ",%s:%s", jq(q, sizeof q, name), jq(q, sizeof q, eq + 1));
         } else if (isbool(a, name)) {
             g_string_append_printf(g, ",%s:true", jq(q, sizeof q, name));
         } else if (i + 1 < a->argc) {
@@ -639,8 +652,7 @@ static void jsrundone(GObject *o, GAsyncResult *res, gpointer p) {
     Req *r = p;
     GError *err = NULL;
     char *j;
-    JSCValue *v = webkit_web_view_call_async_javascript_function_finish(
-        WEBKIT_WEB_VIEW(o), res, &err);
+    JSCValue *v = webkit_web_view_call_async_javascript_function_finish(WEBKIT_WEB_VIEW(o), res, &err);
     if (err) {
         replyerr(r, "%s", err->message);
         g_error_free(err);
@@ -649,8 +661,7 @@ static void jsrundone(GObject *o, GAsyncResult *res, gpointer p) {
     j = jsc_value_to_json(v, 0);
     if (!j)
         replyerr(r, "unserializable result");
-    else if (!strncmp(j, "{\"type\":\"error\"", 15) ||
-             strstr(j, "\"type\":\"error\""))
+    else if (!strncmp(j, "{\"type\":\"error\"", 15) || strstr(j, "\"type\":\"error\""))
         reply(r, j);
     else
         finish(r, j);
@@ -659,12 +670,9 @@ static void jsrundone(GObject *o, GAsyncResult *res, gpointer p) {
 }
 
 /* run verb in auto.js with opts (JSON); cb gets the JSCValue */
-static void jscall(Req *r, const char *verb, const char *opts,
-                   GAsyncReadyCallback cb) {
-    webkit_web_view_call_async_javascript_function(
-        V, "return __hweb.auto.run(v, JSON.parse(a))", -1,
-        g_variant_new_parsed("{'v': <%s>, 'a': <%s>}", verb, opts), "hweb",
-        NULL, NULL, cb, r);
+static void jscall(Req *r, const char *verb, const char *opts, GAsyncReadyCallback cb) {
+    webkit_web_view_call_async_javascript_function(V, "return __hweb.auto.run(v, JSON.parse(a))", -1,
+                                                   g_variant_new_parsed("{'v': <%s>, 'a': <%s>}", verb, opts), "hweb", NULL, NULL, cb, r);
 }
 
 /* ... with the command's own arguments */
@@ -756,11 +764,7 @@ static void motion(double x, double y, guint state) {
     js("hweb", NULL, "__hweb.auto.run('cursor',{_:[%g,%g]})", x, y);
 }
 
-static guint buttonmask(int b) {
-    return b == 1   ? GDK_BUTTON1_MASK
-           : b == 2 ? GDK_BUTTON2_MASK
-                    : GDK_BUTTON3_MASK;
-}
+static guint buttonmask(int b) { return b == 1 ? GDK_BUTTON1_MASK : b == 2 ? GDK_BUTTON2_MASK : GDK_BUTTON3_MASK; }
 
 static void press(double x, double y, int b, guint state) {
     GdkEvent *e = mkev(GDK_BUTTON_PRESS, x, y, state);
@@ -776,8 +780,7 @@ static void release(double x, double y, int b, guint state) {
     sendev(e);
 }
 
-static gboolean ctxmenu(WebKitWebView *v, WebKitContextMenu *m, GdkEvent *e,
-                        WebKitHitTestResult *h, gpointer d) {
+static gboolean ctxmenu(WebKitWebView *v, WebKitContextMenu *m, GdkEvent *e, WebKitHitTestResult *h, gpointer d) {
     (void)v, (void)m, (void)e, (void)h, (void)d;
     /* the page saw its contextmenu event; no GTK menu for a synthetic click */
     return g_get_monotonic_time() - lastsynthright < 500000;
@@ -787,13 +790,9 @@ static gboolean glidestep(gpointer d) {
     double t = (double)++glide.step / glide.steps, e, u;
     Req *r;
     (void)d;
-    e = glide.linear ? t
-        : t < 0.5    ? 4 * t * t * t
-                     : 1 - pow(-2 * t + 2, 3) / 2; /* ease in-out cubic */
+    e = glide.linear ? t : t < 0.5 ? 4 * t * t * t : 1 - pow(-2 * t + 2, 3) / 2; /* ease in-out cubic */
     u = 1 - e;
-    motion(u * u * glide.x0 + 2 * u * e * glide.cx + e * e * glide.x1,
-           u * u * glide.y0 + 2 * u * e * glide.cy + e * e * glide.y1,
-           glide.state);
+    motion(u * u * glide.x0 + 2 * u * e * glide.cx + e * e * glide.x1, u * u * glide.y0 + 2 * u * e * glide.cy + e * e * glide.y1, glide.state);
     if (glide.step < glide.steps)
         return TRUE;
     glide.timer = 0;
@@ -805,8 +804,7 @@ static gboolean glidestep(gpointer d) {
 
 /* move the virtual pointer to x,y along a human-ish path (a bowed,
  * eased curve; straight and linear for drags), then call done */
-static void glideto(Req *r, double x, double y, int instant, double durms,
-                    guint state, int steps, void (*done)(Req *)) {
+static void glideto(Req *r, double x, double y, int instant, double durms, guint state, int steps, void (*done)(Req *)) {
     double dist = hypot(x - px, y - py), arc, nx, ny;
     if (glide.r) {
         replyerr(r, "busy: pointer in motion");
@@ -834,14 +832,11 @@ static void glideto(Req *r, double x, double y, int instant, double durms,
     ny = (x - px) / dist;
     glide.cx = (px + x) / 2 + nx * arc;
     glide.cy = (py + y) / 2 + ny * arc;
-    glide.timer =
-        g_timeout_add((guint)MAX(1, durms / glide.steps), glidestep, NULL);
+    glide.timer = g_timeout_add((guint)MAX(1, durms / glide.steps), glidestep, NULL);
 }
 
 static guint modstate(Args *a) {
-    return (optflag(a, "shift") ? GDK_SHIFT_MASK : 0) |
-           (optflag(a, "ctrl") ? GDK_CONTROL_MASK : 0) |
-           (optflag(a, "alt") ? GDK_MOD1_MASK : 0) |
+    return (optflag(a, "shift") ? GDK_SHIFT_MASK : 0) | (optflag(a, "ctrl") ? GDK_CONTROL_MASK : 0) | (optflag(a, "alt") ? GDK_MOD1_MASK : 0) |
            (optflag(a, "meta") ? GDK_META_MASK : 0);
 }
 
@@ -854,9 +849,7 @@ static int buttonof(Args *a) {
 static void atdone(GObject *o, GAsyncResult *res, gpointer p) {
     Req *r = p;
     GError *err = NULL;
-    JSCValue *v = webkit_web_view_call_async_javascript_function_finish(
-                 WEBKIT_WEB_VIEW(o), res, &err),
-             *t;
+    JSCValue *v = webkit_web_view_call_async_javascript_function_finish(WEBKIT_WEB_VIEW(o), res, &err), *t;
     int i;
     if (err) {
         r->target = g_strdup("null");
@@ -868,27 +861,24 @@ static void atdone(GObject *o, GAsyncResult *res, gpointer p) {
         g_object_unref(v);
     }
     if (!strcmp(r->kind, "mouse_moved")) {
-        replyf(r, "{\"type\":\"mouse_moved\",\"x\":%g,\"y\":%g,\"target\":%s}",
-               r->x, r->y, r->target);
+        replyf(r, "{\"type\":\"mouse_moved\",\"x\":%g,\"y\":%g,\"target\":%s}", r->x, r->y, r->target);
         return;
     }
     for (i = 0; i < r->count; i++) {
         press(r->x, r->y, r->button, r->state);
         release(r->x, r->y, r->button, r->state);
     }
-    js("hweb", NULL, "__hweb.auto.run('cursor',{_:[%g,%g],click:true})", r->x,
-       r->y);
+    js("hweb", NULL, "__hweb.auto.run('cursor',{_:[%g,%g],click:true})", r->x, r->y);
     {
         static char buf[65536];
-        snprintf(
-            buf, sizeof buf,
-            "{\"type\":\"mouse_clicked\",\"x\":%g,\"y\":%g,\"button\":\"%s\","
-            "\"count\":%d,\"target\":%s}",
-            r->x, r->y,
-            r->button == 1   ? "left"
-            : r->button == 2 ? "middle"
-                             : "right",
-            r->count, r->target);
+        snprintf(buf, sizeof buf,
+                 "{\"type\":\"mouse_clicked\",\"x\":%g,\"y\":%g,\"button\":\"%s\","
+                 "\"count\":%d,\"target\":%s}",
+                 r->x, r->y,
+                 r->button == 1   ? "left"
+                 : r->button == 2 ? "middle"
+                                  : "right",
+                 r->count, r->target);
         finish(r, buf);
     }
 }
@@ -919,18 +909,14 @@ static void c_mousemove(Req *r, Args *a) {
         x = atof(pos(a, 0));
         y = atof(pos(a, 1));
     } else {
-        step = n                    ? atof(n)
-               : optflag(a, "less") ? 1
-               : optflag(a, "more") ? 100
-                                    : 10;
+        step = n ? atof(n) : optflag(a, "less") ? 1 : optflag(a, "more") ? 100 : 10;
         x += !strcmp(verb, "right") ? step : !strcmp(verb, "left") ? -step : 0;
         y += !strcmp(verb, "down") ? step : !strcmp(verb, "up") ? -step : 0;
     }
     r->x = x;
     r->y = y;
     snprintf(r->kind, sizeof r->kind, "mouse_moved");
-    glideto(r, x, y, optflag(a, "instant"), optnum(a, "duration", 0),
-            modstate(a), 0, landed);
+    glideto(r, x, y, optflag(a, "instant"), optnum(a, "duration", 0), modstate(a), 0, landed);
 }
 
 /* mouse-click X Y [--button left|right|middle] [--count N|--double]
@@ -947,8 +933,7 @@ static void c_mouseclick(Req *r, Args *a) {
     r->state = modstate(a);
     r->wait = optflag(a, "wait");
     snprintf(r->kind, sizeof r->kind, "mouse_clicked");
-    glideto(r, r->x, r->y, optflag(a, "instant"), optnum(a, "duration", 0),
-            r->state, 0, landed);
+    glideto(r, r->x, r->y, optflag(a, "instant"), optnum(a, "duration", 0), r->state, 0, landed);
 }
 
 /* mouse-press / mouse-release [X Y] [--button B] */
@@ -961,8 +946,7 @@ static void c_mousepress(Req *r, Args *a) {
         press(px, py, b, modstate(a));
     else
         release(px, py, b, modstate(a));
-    replyf(r, "{\"type\":\"%s\",\"x\":%g,\"y\":%g,\"button\":\"%s\"}",
-           down ? "mouse_pressed" : "mouse_released", px, py,
+    replyf(r, "{\"type\":\"%s\",\"x\":%g,\"y\":%g,\"button\":\"%s\"}", down ? "mouse_pressed" : "mouse_released", px, py,
            b == 1   ? "left"
            : b == 2 ? "middle"
                     : "right");
@@ -995,16 +979,13 @@ static void c_mousedrag(Req *r, Args *a) {
     r->state = modstate(a);
     motion(r->w, r->h, r->state);
     press(r->w, r->h, r->button, r->state);
-    glideto(r, r->x, r->y, 0, r->count * 16.0, r->state | buttonmask(r->button),
-            r->count, dragdone);
+    glideto(r, r->x, r->y, 0, r->count * 16.0, r->state | buttonmask(r->button), r->count, dragdone);
 }
 
 static void scrolldone(GObject *o, GAsyncResult *res, gpointer p) {
     Req *r = p;
     GError *err = NULL;
-    JSCValue *v = webkit_web_view_call_async_javascript_function_finish(
-                 WEBKIT_WEB_VIEW(o), res, &err),
-             *sx, *sy;
+    JSCValue *v = webkit_web_view_call_async_javascript_function_finish(WEBKIT_WEB_VIEW(o), res, &err), *sx, *sy;
     double x = 0, y = 0;
     if (!err) {
         sx = jsc_value_object_get_property(v, "scrollX");
@@ -1055,12 +1036,8 @@ static void c_mousescroll(Req *r, Args *a) {
     }
     if (!dir)
         dir = "down";
-    pxls = n                    ? atof(n)
-           : optflag(a, "less") ? 100
-           : optflag(a, "more") ? 700
-                                : 300;
-    unit =
-        MAX(40, lround(gtk_widget_get_allocated_height(view) / zoom() * 0.11));
+    pxls = n ? atof(n) : optflag(a, "less") ? 100 : optflag(a, "more") ? 700 : 300;
+    unit = MAX(40, lround(gtk_widget_get_allocated_height(view) / zoom() * 0.11));
     if (!strcmp(dir, "up"))
         dy = -pxls;
     else if (!strcmp(dir, "left"))
@@ -1087,8 +1064,7 @@ static void c_mousescroll(Req *r, Args *a) {
 
 static void hidedone(GObject *o, GAsyncResult *res, gpointer p) {
     GError *err = NULL;
-    JSCValue *v = webkit_web_view_call_async_javascript_function_finish(
-        WEBKIT_WEB_VIEW(o), res, &err);
+    JSCValue *v = webkit_web_view_call_async_javascript_function_finish(WEBKIT_WEB_VIEW(o), res, &err);
     if (err)
         g_error_free(err);
     else
@@ -1105,17 +1081,8 @@ static void c_mousehide(Req *r, Args *a) {
 static guint keyvalof(const char *name, guint state) {
     static const struct {
         const char *dom, *gdk;
-    } map[] = {{"Enter", "Return"},
-               {"Esc", "Escape"},
-               {"Backspace", "BackSpace"},
-               {"ArrowUp", "Up"},
-               {"ArrowDown", "Down"},
-               {"ArrowLeft", "Left"},
-               {"ArrowRight", "Right"},
-               {"PageUp", "Page_Up"},
-               {"PageDown", "Page_Down"},
-               {"Space", "space"},
-               {" ", "space"}};
+    } map[] = {{"Enter", "Return"},     {"Esc", "Escape"},     {"Backspace", "BackSpace"}, {"ArrowUp", "Up"},  {"ArrowDown", "Down"}, {"ArrowLeft", "Left"},
+               {"ArrowRight", "Right"}, {"PageUp", "Page_Up"}, {"PageDown", "Page_Down"},  {"Space", "space"}, {" ", "space"}};
     size_t i;
     guint kv;
     if (g_utf8_strlen(name, -1) == 1) {
@@ -1153,9 +1120,7 @@ static void sendkey(guint keyval, guint state, int down) {
 static void keydone(GObject *o, GAsyncResult *res, gpointer p) {
     Req *r = p;
     GError *err = NULL;
-    JSCValue *v = webkit_web_view_call_async_javascript_function_finish(
-                 WEBKIT_WEB_VIEW(o), res, &err),
-             *f;
+    JSCValue *v = webkit_web_view_call_async_javascript_function_finish(WEBKIT_WEB_VIEW(o), res, &err), *f;
     char *focused = NULL, q[200];
     static char buf[65536];
     if (!err) {
@@ -1164,9 +1129,7 @@ static void keydone(GObject *o, GAsyncResult *res, gpointer p) {
         g_object_unref(f), g_object_unref(v);
     } else
         g_error_free(err);
-    snprintf(buf, sizeof buf,
-             "{\"type\":\"key_sent\",\"key\":%s,\"focused\":%s}",
-             jq(q, sizeof q, r->key), focused ? focused : "null");
+    snprintf(buf, sizeof buf, "{\"type\":\"key_sent\",\"key\":%s,\"focused\":%s}", jq(q, sizeof q, r->key), focused ? focused : "null");
     g_free(focused);
     finish(r, buf);
 }
@@ -1187,9 +1150,7 @@ static void keysend(Req *r) {
 static void keyfocused(GObject *o, GAsyncResult *res, gpointer p) {
     Req *r = p;
     GError *err = NULL;
-    JSCValue *v = webkit_web_view_call_async_javascript_function_finish(
-                 WEBKIT_WEB_VIEW(o), res, &err),
-             *f;
+    JSCValue *v = webkit_web_view_call_async_javascript_function_finish(WEBKIT_WEB_VIEW(o), res, &err), *f;
     int ok = 0;
     if (err) {
         replyerr(r, "%s", err->message);
@@ -1209,9 +1170,7 @@ static void keyfocused(GObject *o, GAsyncResult *res, gpointer p) {
 /* key NAME [--shift --ctrl --alt --meta] [--selector css] [--wait];
  * enter and space are shortcuts */
 static void c_key(Req *r, Args *a) {
-    const char *name = a->argv[0][0] == 'e'   ? "Enter"
-                       : a->argv[0][0] == 's' ? " "
-                                              : pos(a, 0);
+    const char *name = a->argv[0][0] == 'e' ? "Enter" : a->argv[0][0] == 's' ? " " : pos(a, 0);
     const char *sel = optstr(a, "selector");
     char opts[8300], q[8200];
     if (!name) {
@@ -1231,8 +1190,7 @@ static void c_key(Req *r, Args *a) {
     snprintf(r->key, sizeof r->key, "%s", name);
     r->wait = optflag(a, "wait");
     if (sel) {
-        snprintf(opts, sizeof opts, "{\"_\":[],\"selector\":%s}",
-                 jq(q, sizeof q, sel));
+        snprintf(opts, sizeof opts, "{\"_\":[],\"selector\":%s}", jq(q, sizeof q, sel));
         jscall(r, "focus", opts, keyfocused);
     } else
         keysend(r);
@@ -1243,8 +1201,7 @@ static void typedone(GObject *o, GAsyncResult *res, gpointer p) {
     Req *r = p;
     GError *err = NULL;
     char *j;
-    JSCValue *v = webkit_web_view_call_async_javascript_function_finish(
-        WEBKIT_WEB_VIEW(o), res, &err);
+    JSCValue *v = webkit_web_view_call_async_javascript_function_finish(WEBKIT_WEB_VIEW(o), res, &err);
     if (err) {
         replyerr(r, "%s", err->message);
         g_error_free(err);
@@ -1277,14 +1234,14 @@ static void c_type(Req *r, Args *a) {
  * tokenized, with chrome-dumper's --flag grammar. */
 
 static void c_open(Req *r, Args *a) {
-    char *u = tourl(a->rest);
+    char *u = tourlhere(a->rest);
     webkit_web_view_load_uri(V, u);
     g_free(u);
     finish(r, "{\"type\":\"navigated\"}");
 }
 
 static void c_nav(Req *r, Args *a) {
-    char *u = tourl(pos(a, 0) ? pos(a, 0) : "");
+    char *u = tourlhere(pos(a, 0) ? pos(a, 0) : "");
     webkit_web_view_load_uri(V, u);
     g_free(u);
     r->wait = optflag(a, "wait");
@@ -1294,8 +1251,7 @@ static void c_nav(Req *r, Args *a) {
 static void c_tab(Req *r, Args *a) {
     char *u = tourl(a->rest), q[4200];
     int priv = a->argv[0][0] == 'p', pid = spawn(u, priv, "");
-    replyf(r, "{\"type\":\"opened\",\"pid\":%d,\"url\":%s,\"private\":%s}", pid,
-           jq(q, sizeof q, u), priv ? "true" : "false");
+    replyf(r, "{\"type\":\"opened\",\"pid\":%d,\"url\":%s,\"private\":%s}", pid, jq(q, sizeof q, u), priv ? "true" : "false");
     g_free(u);
 }
 
@@ -1346,8 +1302,7 @@ static void c_quit(Req *r, Args *a) {
 static void c_scroll(Req *r, Args *a) {
     const char *p = pos(a, 0);
     if (p && npos(a) == 2 && a->argc == 3) {
-        js("hweb", NULL, "scrollBy(%d,%d)", atoi(p) * scrollstep,
-           atoi(pos(a, 1)) * scrollstep);
+        js("hweb", NULL, "scrollBy(%d,%d)", atoi(p) * scrollstep, atoi(pos(a, 1)) * scrollstep);
         ok(r);
         return;
     }
@@ -1388,8 +1343,7 @@ static void c_zoom(Req *r, Args *a) {
     z = z < 0.25 ? 0.25 : z > 5.0 ? 5.0 : z;
     if (z != webkit_web_view_get_zoom_level(V))
         webkit_web_view_set_zoom_level(V, z);
-    replyf(r, "{\"type\":\"zoomed\",\"percent\":%d,\"factor\":%.3f}",
-           (int)(z * 100 + 0.5), z);
+    replyf(r, "{\"type\":\"zoomed\",\"percent\":%d,\"factor\":%.3f}", (int)(z * 100 + 0.5), z);
 }
 
 static void c_find(Req *r, Args *a) {
@@ -1435,16 +1389,14 @@ static void c_js(Req *r, Args *a) {
     const char *p = a->rest;
     int body = 0;
     while ((p = strstr(p, "return"))) {
-        if ((p == a->rest || !g_ascii_isalnum(p[-1])) &&
-            !g_ascii_isalnum(p[6]) && p[6] != '_') {
+        if ((p == a->rest || !g_ascii_isalnum(p[-1])) && !g_ascii_isalnum(p[6]) && p[6] != '_') {
             body = 1;
             break;
         }
         p += 6;
     }
     if (body)
-        webkit_web_view_call_async_javascript_function(
-            V, a->rest, -1, NULL, NULL, NULL, NULL, jsfndone, r);
+        webkit_web_view_call_async_javascript_function(V, a->rest, -1, NULL, NULL, NULL, NULL, jsfndone, r);
     else
         js(NULL, r, "%s", a->rest);
 }
@@ -1478,14 +1430,105 @@ static void c_yank(Req *r, Args *a) {
     replyf(r, "{\"type\":\"yanked\",\"url\":%s}", jq(q, sizeof q, u));
 }
 
+/* the row of a download, NULL once the ring has moved past it */
+static Download *dlrow(WebKitDownload *dl) {
+    int id = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(dl), "dlid"));
+    Download *d = &dls[id % LENGTH(dls)];
+    return id && d->id == id ? d : NULL;
+}
+
+static int dlactive(void) {
+    size_t i;
+    int n = 0;
+    for (i = 0; i < LENGTH(dls); i++)
+        n += dls[i].id && dls[i].state == DL_ACTIVE;
+    return n;
+}
+
+/* one row as JSON */
+static void dljson(GString *g, const Download *d) {
+    char q[4200];
+    g_string_append_printf(g, "{\"url\":%s,", jq(q, sizeof q, d->url));
+    g_string_append_printf(g, "\"path\":%s,", jq(q, sizeof q, d->path));
+    g_string_append_printf(g, "\"size\":%llu,\"state\":\"%s\"", (unsigned long long)d->size,
+                           d->state == DL_ACTIVE ? "active"
+                           : d->state == DL_DONE ? "done"
+                                                 : "failed");
+    if (d->state == DL_FAILED)
+        g_string_append_printf(g, ",\"error\":%s", jq(q, sizeof q, d->error));
+    g_string_append_c(g, '}');
+}
+
+static void dlsreply(Req *r) {
+    GString *g = g_string_new(NULL);
+    int i, from = ndls > (int)LENGTH(dls) ? ndls - (int)LENGTH(dls) : 0;
+    g_string_append_printf(g,
+                           "{\"type\":\"downloads\",\"active\":%d,"
+                           "\"downloads\":[",
+                           dlactive());
+    for (i = from; i < ndls; i++) {
+        if (i > from)
+            g_string_append_c(g, ',');
+        dljson(g, &dls[(i + 1) % LENGTH(dls)]);
+    }
+    g_string_append(g, "]}");
+    reply(r, g->str);
+    g_string_free(g, TRUE);
+}
+
+/* a `downloads --wait` is answered once nothing is active and no load
+ * is under way (a click's navigation may still turn into a download);
+ * called whenever a download or a load ends, and 300 ms after the
+ * command when nothing was happening then */
+static gboolean dlsettle(gpointer p) {
+    size_t i;
+    (void)p;
+    if (dlactive() || webkit_web_view_is_loading(V))
+        return G_SOURCE_REMOVE;
+    for (i = 0; i < LENGTH(reqs); i++)
+        if (reqs[i].used && !strcmp(reqs[i].kind, "downloads")) {
+            reqs[i].timer = 0;
+            dlsreply(&reqs[i]);
+        }
+    return G_SOURCE_REMOVE;
+}
+
+/* download [URL] [--out PATH] [--wait]: save URL (the page without one)
+ * to downloaddir under the server's name, or to PATH (a directory keeps
+ * the name; a file is overwritten). --wait holds the reply for the end
+ * and answers with the path and size */
 static void c_download(Req *r, Args *a) {
-    const char *u = *a->rest ? a->rest : webkit_web_view_get_uri(V);
-    if (!u) {
+    const char *u = pos(a, 0), *out = optstr(a, "out");
+    WebKitDownload *dl;
+    char q[4200];
+    if (!u)
+        u = webkit_web_view_get_uri(V);
+    if (!u || !*u) {
         replyerr(r, "nothing to download");
         return;
     }
-    webkit_web_view_download_uri(V, u);
-    ok(r);
+    /* download-started (dlstarted, which makes the row) comes later,
+     * from the main loop: leave it what it needs on the object */
+    dl = webkit_web_view_download_uri(V, u);
+    if (out && *out)
+        g_object_set_data_full(G_OBJECT(dl), "out", expandhome(out), g_free);
+    if (optflag(a, "wait")) {
+        g_object_set_data(G_OBJECT(dl), "req", r);
+        return;
+    }
+    replyf(r, "{\"type\":\"download\",\"url\":%s}", jq(q, sizeof q, u));
+}
+
+/* downloads [--wait]: this window's downloads, oldest first; --wait
+ * holds the reply until none is active (see dlsettle) */
+static void c_downloads(Req *r, Args *a) {
+    if (!optflag(a, "wait")) {
+        dlsreply(r);
+        return;
+    }
+    snprintf(r->kind, sizeof r->kind, "downloads");
+    if (!dlactive() && !webkit_web_view_is_loading(V))
+        r->timer = g_timeout_add(300, dlsettle, NULL);
 }
 
 static void c_prompt(Req *r, Args *a) {
@@ -1499,8 +1542,7 @@ static void c_echo(Req *r, Args *a) {
 }
 
 static void c_info(Req *r, Args *a) {
-    const char *t = webkit_web_view_get_title(V),
-               *u = webkit_web_view_get_uri(V);
+    const char *t = webkit_web_view_get_title(V), *u = webkit_web_view_get_uri(V);
     double z = webkit_web_view_get_zoom_level(V);
     char qt[4096], qu[4096], qp[4096];
     (void)a;
@@ -1508,13 +1550,9 @@ static void c_info(Req *r, Args *a) {
            "{\"type\":\"info\",\"pid\":%d,\"url\":%s,\"title\":%s,"
            "\"focused\":%s,\"active\":%lld,\"private\":%s,\"profile\":%s,"
            "\"zoom\":%d,\"mode\":\"%s\",\"width\":%d,\"height\":%d}",
-           (int)getpid(), jq(qu, sizeof qu, u ? u : ""),
-           jq(qt, sizeof qt, t ? t : ""),
-           gtk_window_is_active(GTK_WINDOW(win)) ? "true" : "false",
-           (long long)lastactive, private ? "true" : "false",
-           jq(qp, sizeof qp, profile), (int)(z * 100 + 0.5), modename[mode],
-           (int)(gtk_widget_get_allocated_width(view) / z),
-           (int)(gtk_widget_get_allocated_height(view) / z));
+           (int)getpid(), jq(qu, sizeof qu, u ? u : ""), jq(qt, sizeof qt, t ? t : ""), gtk_window_is_active(GTK_WINDOW(win)) ? "true" : "false",
+           (long long)lastactive, private ? "true" : "false", jq(qp, sizeof qp, profile), (int)(z * 100 + 0.5), modename[mode],
+           (int)(gtk_widget_get_allocated_width(view) / z), (int)(gtk_widget_get_allocated_height(view) / z));
 }
 
 static void c_title(Req *r, Args *a) {
@@ -1537,9 +1575,7 @@ static gboolean resized(gpointer p) {
 static void c_resize(Req *r, Args *a) {
     const char *p = pos(a, 0);
     int w = 0, h = 0;
-    if (p &&
-        (sscanf(p, "%dx%d", &w, &h) == 2 || sscanf(p, "%d,%d", &w, &h) == 2) &&
-        w > 0 && h > 0)
+    if (p && (sscanf(p, "%dx%d", &w, &h) == 2 || sscanf(p, "%d,%d", &w, &h) == 2) && w > 0 && h > 0)
         gtk_window_resize(GTK_WINDOW(win), w, h);
     else if (p) {
         replyerr(r, "resize: expected WxH");
@@ -1553,8 +1589,7 @@ static void c_blockupdate(Req *r, Args *a) {
     const char *argv[] = {"/bin/sh", "-c", blockupdate, "sh", path, NULL};
     const char *msg = "";
     (void)a;
-    g_spawn_sync(NULL, (char **)argv, NULL, G_SPAWN_DEFAULT, NULL, NULL, &out,
-                 &err, NULL, NULL);
+    g_spawn_sync(NULL, (char **)argv, NULL, G_SPAWN_DEFAULT, NULL, NULL, &out, &err, NULL, NULL);
     if (out && *g_strstrip(out))
         msg = out;
     else if (err)
@@ -1563,6 +1598,31 @@ static void c_blockupdate(Req *r, Args *a) {
     setstatus(msg);
     replyf(r, "{\"type\":\"blockupdate\",\"output\":%s}", jq(q, sizeof q, msg));
     g_free(out), g_free(err), g_free(path);
+}
+
+/* tlsaccept: trust the host of the last tls failure (in this and, unless
+ * private, every later window: <data>/tlstrust) and load the page again */
+static void c_tlsaccept(Req *r, Args *a) {
+    char buf[600], q[512];
+    FILE *f;
+    if (!badcert || !badhost[0]) {
+        replyerr(r, "no refused certificate to accept");
+        return;
+    }
+    askcmd[0] = 0;
+    webkit_web_context_allow_tls_certificate_for_host(webctx, badcert, badhost);
+    if (!tlstrusted(badhost)) {
+        g_ptr_array_add(trusted, g_strdup(badhost));
+        if (!private && (f = fopen(tlsfile, "a"))) {
+            fprintf(f, "%s\n", badhost);
+            fclose(f);
+        }
+    }
+    ev("tlsaccept %s", badhost);
+    webkit_web_view_load_uri(V, baduri);
+    r->wait = optflag(a, "wait");
+    snprintf(buf, sizeof buf, "{\"type\":\"tlsaccepted\",\"host\":%s}", jq(q, sizeof q, badhost));
+    finish(r, buf);
 }
 
 /* files: <dumpdir>/<pid>_<title>.<ext> unless --out gave a path */
@@ -1579,8 +1639,7 @@ static const char *outpath(Req *r, const char *ext) {
         strcpy(name, "page");
     dir = expandhome(dumpdir);
     g_mkdir_with_parents(dir, 0755);
-    snprintf(r->path, sizeof r->path, "%s/%d_%s.%s", dir, (int)getpid(), name,
-             ext);
+    snprintf(r->path, sizeof r->path, "%s/%d_%s.%s", dir, (int)getpid(), name, ext);
     g_free(dir);
     return r->path;
 }
@@ -1588,8 +1647,7 @@ static const char *outpath(Req *r, const char *ext) {
 static void snapdone(GObject *o, GAsyncResult *res, gpointer p) {
     Req *r = p;
     GError *err = NULL;
-    cairo_surface_t *s =
-        webkit_web_view_get_snapshot_finish(WEBKIT_WEB_VIEW(o), res, &err);
+    cairo_surface_t *s = webkit_web_view_get_snapshot_finish(WEBKIT_WEB_VIEW(o), res, &err);
     double k = zoom() * gtk_widget_get_scale_factor(view);
     const char *path;
     char qp[4300], qu[4096], qt[4096], rect[128];
@@ -1600,17 +1658,14 @@ static void snapdone(GObject *o, GAsyncResult *res, gpointer p) {
         return;
     }
     if (r->w > 0 && r->h > 0) { /* crop, CSS px -> device px */
-        cairo_surface_t *c = cairo_image_surface_create(
-            CAIRO_FORMAT_ARGB32, (int)(r->w * k), (int)(r->h * k));
+        cairo_surface_t *c = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, (int)(r->w * k), (int)(r->h * k));
         cairo_t *cr = cairo_create(c);
         cairo_set_source_surface(cr, s, -r->x * k, -r->y * k);
         cairo_paint(cr);
         cairo_destroy(cr);
         cairo_surface_destroy(s);
         s = c;
-        snprintf(rect, sizeof rect,
-                 "{\"x\":%g,\"y\":%g,\"width\":%g,\"height\":%g}", r->x, r->y,
-                 r->w, r->h);
+        snprintf(rect, sizeof rect, "{\"x\":%g,\"y\":%g,\"width\":%g,\"height\":%g}", r->x, r->y, r->w, r->h);
     } else
         strcpy(rect, "null");
     w = cairo_image_surface_get_width(s);
@@ -1630,20 +1685,15 @@ static void snapdone(GObject *o, GAsyncResult *res, gpointer p) {
         replyerr(r, "cannot write %s", path);
         return;
     }
-    replyf(
-        r,
-        "{\"type\":\"screenshot_result\",\"path\":%s,\"url\":%s,\"title\":%s,"
-        "\"format\":\"%s\",\"width\":%d,\"height\":%d,\"rect\":%s}",
-        jq(qp, sizeof qp, path), jq(qu, sizeof qu, webkit_web_view_get_uri(V)),
-        jq(qt, sizeof qt, webkit_web_view_get_title(V)), r->fmt, w, h, rect);
+    replyf(r,
+           "{\"type\":\"screenshot_result\",\"path\":%s,\"url\":%s,\"title\":%s,"
+           "\"format\":\"%s\",\"width\":%d,\"height\":%d,\"rect\":%s}",
+           jq(qp, sizeof qp, path), jq(qu, sizeof qu, webkit_web_view_get_uri(V)), jq(qt, sizeof qt, webkit_web_view_get_title(V)), r->fmt, w, h, rect);
 }
 
 static void snapshot(Req *r) {
-    webkit_web_view_get_snapshot(V,
-                                 r->full ? WEBKIT_SNAPSHOT_REGION_FULL_DOCUMENT
-                                         : WEBKIT_SNAPSHOT_REGION_VISIBLE,
-                                 WEBKIT_SNAPSHOT_OPTIONS_NONE, NULL, snapdone,
-                                 r);
+    webkit_web_view_get_snapshot(V, r->full ? WEBKIT_SNAPSHOT_REGION_FULL_DOCUMENT : WEBKIT_SNAPSHOT_REGION_VISIBLE, WEBKIT_SNAPSHOT_OPTIONS_NONE, NULL,
+                                 snapdone, r);
 }
 
 static double prop(JSCValue *o, const char *name) {
@@ -1657,9 +1707,7 @@ static double prop(JSCValue *o, const char *name) {
 static void shotdone(GObject *o, GAsyncResult *res, gpointer p) {
     Req *r = p;
     GError *err = NULL;
-    JSCValue *v = webkit_web_view_call_async_javascript_function_finish(
-                 WEBKIT_WEB_VIEW(o), res, &err),
-             *rect, *e;
+    JSCValue *v = webkit_web_view_call_async_javascript_function_finish(WEBKIT_WEB_VIEW(o), res, &err), *rect, *e;
     char *msg;
     if (err) {
         replyerr(r, "%s", err->message);
@@ -1690,8 +1738,7 @@ static void shotdone(GObject *o, GAsyncResult *res, gpointer p) {
  * whole document with --full) to a file */
 static void c_screenshot(Req *r, Args *a) {
     const char *fmt = optstr(a, "format"), *out = optstr(a, "out");
-    snprintf(r->fmt, sizeof r->fmt, "%s",
-             fmt && !strcmp(fmt, "jpeg") ? "jpeg" : "png");
+    snprintf(r->fmt, sizeof r->fmt, "%s", fmt && !strcmp(fmt, "jpeg") ? "jpeg" : "png");
     r->quality = (int)optnum(a, "quality", 85);
     r->full = optflag(a, "full");
     if (out)
@@ -1725,9 +1772,7 @@ static void jqg(GString *g, const char *s) {
 static void dumpdone(GObject *o, GAsyncResult *res, gpointer p) {
     Req *r = p;
     GError *err = NULL;
-    JSCValue *v = webkit_web_view_call_async_javascript_function_finish(
-                 WEBKIT_WEB_VIEW(o), res, &err),
-             *h;
+    JSCValue *v = webkit_web_view_call_async_javascript_function_finish(WEBKIT_WEB_VIEW(o), res, &err), *h;
     char *html;
     const char *path;
     GString *g;
@@ -1750,8 +1795,7 @@ static void dumpdone(GObject *o, GAsyncResult *res, gpointer p) {
     g_string_append_printf(g,
                            "{\"type\":\"dump_result\",\"path\":%s,\"bytes\":%"
                            "zu,\"url\":%s,\"title\":%s",
-                           jq(qp, sizeof qp, path), strlen(html),
-                           jq(qu, sizeof qu, webkit_web_view_get_uri(V)),
+                           jq(qp, sizeof qp, path), strlen(html), jq(qu, sizeof qu, webkit_web_view_get_uri(V)),
                            jq(qt, sizeof qt, webkit_web_view_get_title(V)));
     if (r->full) {
         g_string_append(g, ",\"html\":");
@@ -1772,70 +1816,187 @@ static void c_dump(Req *r, Args *a) {
     jscall(r, "dump", "{}", dumpdone);
 }
 
+/* the whole command language: `help` prints this table, `hweb -h` it too,
+ * `:` completion offers the names. The summary is one line: what the verb
+ * does and its arguments (a chrome-dumper-style agent reads it to learn
+ * the surface). The raw verbs take the rest of the line verbatim. */
 static const struct command commands[] = {
-    /* name          handler        boolean flags */
-    {"open", c_open, ""},
-    {"nav", c_nav, "wait"},
-    {"tab", c_tab, ""},
-    {"private", c_tab, ""},
-    {"back", c_back, "wait"},
-    {"forward", c_forward, "wait"},
-    {"reload", c_reload, "wait"},
-    {"reload!", c_reload, "wait"},
-    {"stop", c_stop, ""},
-    {"quit", c_quit, ""},
-    {"close", c_quit, ""},
-    {"scroll", c_scroll, "no-smooth"},
-    {"scrollpage", c_scrollpage, ""},
-    {"scrollto", c_scrollto, ""},
-    {"zoom", c_zoom, "in,out,reset"},
-    {"find", c_find, ""},
-    {"findnext", c_findnext, ""},
-    {"findprev", c_findnext, ""},
-    {"insert", c_insert, ""},
-    {"normal", c_normal, ""},
-    {"hint", c_hint, ""},
-    {"js", c_js, ""},
-    {"inject", c_inject, ""},
-    {"inspect", c_inspect, ""},
-    {"yank", c_yank, ""},
-    {"download", c_download, ""},
-    {"prompt", c_prompt, ""},
-    {"echo", c_echo, ""},
-    {"title", c_title, ""},
-    {"info", c_info, ""},
-    {"windows", c_info, ""},
-    {"resize", c_resize, ""},
-    {"blockupdate", c_blockupdate, ""},
+    /* name          handler        boolean flags          summary */
+    {"help", c_help, "", "HELP [VERB] — this list, or one verb in full"},
+    {"open", c_open, "", "OPEN [URL|QUERY] — load it here (raw; no argument: homepage)"},
+    {"nav", c_nav, "wait", "NAV URL [--wait] — load a url (tokenized)"},
+    {"tab", c_tab, "", "TAB [URL] — a new window, replies its pid (raw)"},
+    {"private", c_tab, "", "PRIVATE [URL] — a new private window (raw)"},
+    {"back", c_back, "wait", "BACK [N] [--wait] — history back N times"},
+    {"forward", c_forward, "wait", "FORWARD [N] [--wait] — history forward N times"},
+    {"reload", c_reload, "wait", "RELOAD [--wait] — load again"},
+    {"reload!", c_reload, "wait", "RELOAD! — load again, bypassing the cache"},
+    {"stop", c_stop, "", "STOP — abort the load, leave insert/hint mode"},
+    {"quit", c_quit, "", "QUIT — close this window (ZZ, q)"},
+    {"close", c_quit, "", "CLOSE — quit"},
+    {"scroll", c_scroll, "no-smooth",
+     "SCROLL DX DY | SCROLL up|down [--pages F] [--pixels N] [--to "
+     "top|bottom|CSS] [--no-smooth]"},
+    {"scrollpage", c_scrollpage, "", "SCROLLPAGE F — scroll by F viewport heights"},
+    {"scrollto", c_scrollto, "", "SCROLLTO Y — to Y px, negative: the bottom (gg/G)"},
+    {"zoom", c_zoom, "in,out,reset", "ZOOM [PCT|+|-] [--in [PCT]|--out [PCT]|--reset] — percent"},
+    {"find", c_find, "", "FIND TEXT — highlight and jump to matches (/; raw)"},
+    {"findnext", c_findnext, "", "FINDNEXT — next match (n)"},
+    {"findprev", c_findnext, "", "FINDPREV — previous match (N)"},
+    {"insert", c_insert, "", "INSERT — keys go to the page (i)"},
+    {"normal", c_normal, "", "NORMAL — back to normal mode (Escape/insert mode end)"},
+    {"hint", c_hint, "", "HINT open|new|yank|download — label the links (f/F/gf/gD)"},
+    {"js", c_js, "",
+     "JS CODE — evaluate in the page (raw; a `return` function body is "
+     "awaited)"},
+    {"inject", c_inject, "", "INJECT FILE — run FILE in every page now and from now on (raw)"},
+    {"inspect", c_inspect, "", "INSPECT — toggle the WebKit inspector (gd)"},
+    {"yank", c_yank, "", "YANK [URL] — url to the clipboard (yy)"},
+    {"download", c_download, "wait",
+     "DOWNLOAD [URL] [--out PATH] [--wait] — save it (the page without a "
+     "url) to downloaddir, or PATH; --wait replies the file"},
+    {"downloads", c_downloads, "wait",
+     "DOWNLOADS [--wait] — this window's downloads; --wait: once none is "
+     "active"},
+    {"prompt", c_prompt, "", "PROMPT TEXT — open the : entry pre-filled (raw)"},
+    {"echo", c_echo, "", "ECHO TEXT — show TEXT in the status bar (raw)"},
+    {"title", c_title, "", "TITLE — reply the page title, then INFO"},
+    {"info", c_info, "", "INFO — pid, url, title, focus, profile, zoom, mode, size"},
+    {"windows", c_info, "", "WINDOWS — INFO (the same reply)"},
+    {"resize", c_resize, "", "RESIZE WxH — ask the WM for this size"},
+    {"blockupdate", c_blockupdate, "",
+     "BLOCKUPDATE — refetch the blocklist (config.h snippet) and show the "
+     "result"},
+    {"tlsaccept", c_tlsaccept, "wait",
+     "TLSACCEPT [--wait] — trust the host of the last tls failure (y to the "
+     "status bar question)"},
     /* auto.js */
-    {"click", c_auto, "wait"},
-    {"focus", c_auto, ""},
-    {"type", c_type, "no-clear,submit,wait"},
-    {"input", c_type, "no-clear,submit,wait"},
-    {"select", c_auto, "no-mouse,no-scroll,no-focus"},
-    {"select-clear", c_auto, ""},
-    {"highlight", c_auto, "all,no-scroll"},
-    {"clear-highlights", c_auto, ""},
-    {"metrics", c_auto, ""},
-    {"active", c_auto, ""},
-    {"screenshot", c_screenshot, "full"},
-    {"dump", c_dump, "stdout"},
-    /* synthesized input */
-    {"mouse-move", c_mousemove, "instant,shift,ctrl,alt,meta"},
-    {"mouse-up", c_mousemove, "less,more,instant,shift,ctrl,alt,meta"},
-    {"mouse-down", c_mousemove, "less,more,instant,shift,ctrl,alt,meta"},
-    {"mouse-left", c_mousemove, "less,more,instant,shift,ctrl,alt,meta"},
-    {"mouse-right", c_mousemove, "less,more,instant,shift,ctrl,alt,meta"},
-    {"mouse-click", c_mouseclick, "double,instant,wait,shift,ctrl,alt,meta"},
-    {"mouse-press", c_mousepress, "shift,ctrl,alt,meta"},
-    {"mouse-release", c_mousepress, "shift,ctrl,alt,meta"},
-    {"mouse-drag", c_mousedrag, "shift,ctrl,alt,meta"},
-    {"mouse-scroll", c_mousescroll, "less,more,shift,ctrl,alt,meta"},
-    {"mouse-hide", c_mousehide, ""},
-    {"key", c_key, "shift,ctrl,alt,meta,wait"},
-    {"enter", c_key, "shift,ctrl,alt,meta,wait"},
-    {"space", c_key, "shift,ctrl,alt,meta,wait"},
+    {"click", c_auto, "wait", "CLICK [--selector CSS|--text S] [--nth N] [--wait] — click an element"},
+    {"focus", c_auto, "", "FOCUS [--selector CSS|--text S] [--nth N] — focus an element"},
+    {"type", c_type, "no-clear,submit,wait",
+     "TYPE VALUE [--selector|--placeholder|--label S] [--nth N] [--no-clear] "
+     "[--submit] [--wait]"},
+    {"input", c_type, "no-clear,submit,wait", "INPUT VALUE ... — the same as TYPE"},
+    {"select", c_auto, "no-mouse,no-scroll,no-focus",
+     "SELECT --selector CSS|--text S|--from P --to P|--rect x1,y1,x2,y2 "
+     "[--no-mouse --no-scroll --no-focus]"},
+    {"select-clear", c_auto, "", "SELECT-CLEAR — drop the selection"},
+    {"highlight", c_auto, "all,no-scroll",
+     "HIGHLIGHT --selector|--text|--rect R [--all] [--nth N] [--color #HEX] "
+     "[--label S] [--duration MS] [--no-scroll]"},
+    {"clear-highlights", c_auto, "", "CLEAR-HIGHLIGHTS — remove the boxes"},
+    {"metrics", c_auto, "", "METRICS — viewport, scroll position, device pixel ratio"},
+    {"active", c_auto, "", "ACTIVE — the focused element"},
+    {"screenshot", c_screenshot, "full",
+     "SCREENSHOT [--format png|jpeg] [--quality N] [--rect X,Y,W,H|--selector "
+     "CSS|--text S] [--full] [--out PATH]"},
+    {"dump", c_dump, "stdout", "DUMP [--out PATH] [--stdout] — the live DOM (without our overlays)"},
+    /* synthesized input: trusted events, coordinates in CSS px */
+    {"mouse-move", c_mousemove, "instant,shift,ctrl,alt,meta",
+     "MOUSE-MOVE X Y [--instant|--duration MS] [modifiers] — glide the virtual "
+     "pointer"},
+    {"mouse-up", c_mousemove, "less,more,instant,shift,ctrl,alt,meta",
+     "MOUSE-UP [N] [--less|--more] [--instant] [modifiers] — nudge the pointer "
+     "up"},
+    {"mouse-down", c_mousemove, "less,more,instant,shift,ctrl,alt,meta", "MOUSE-DOWN [N] [--less|--more] — nudge down"},
+    {"mouse-left", c_mousemove, "less,more,instant,shift,ctrl,alt,meta", "MOUSE-LEFT [N] [--less|--more] — nudge left"},
+    {"mouse-right", c_mousemove, "less,more,instant,shift,ctrl,alt,meta", "MOUSE-RIGHT [N] [--less|--more] — nudge right"},
+    {"mouse-click", c_mouseclick, "double,instant,wait,shift,ctrl,alt,meta",
+     "MOUSE-CLICK X Y [--button left|right|middle] [--count N|--double] "
+     "[--instant] [--wait] [modifiers]"},
+    {"mouse-press", c_mousepress, "shift,ctrl,alt,meta", "MOUSE-PRESS [X Y] [--button B] [modifiers] — button down (drag start)"},
+    {"mouse-release", c_mousepress, "shift,ctrl,alt,meta", "MOUSE-RELEASE [X Y] [--button B] — button up"},
+    {"mouse-drag", c_mousedrag, "shift,ctrl,alt,meta", "MOUSE-DRAG X1 Y1 X2 Y2 [--steps N] [--button B] [modifiers]"},
+    {"mouse-scroll", c_mousescroll, "less,more,shift,ctrl,alt,meta",
+     "MOUSE-SCROLL [up|down|left|right] [N] [--less|--more] [--at X Y] "
+     "[modifiers]"},
+    {"mouse-hide", c_mousehide, "", "MOUSE-HIDE — hide the drawn pointer"},
+    {"key", c_key, "shift,ctrl,alt,meta,wait",
+     "KEY NAME [--selector CSS] [--wait] [modifiers] — press a key by GDK "
+     "name"},
+    {"enter", c_key, "shift,ctrl,alt,meta,wait", "ENTER [--selector CSS] [--wait] [modifiers] — press Return"},
+    {"space", c_key, "shift,ctrl,alt,meta,wait", "SPACE [--selector CSS] [--wait] [modifiers] — press space"},
 };
+
+/* the command language and the keymap as text: everything (`help`, `hweb
+ * -h`), one verb with its keys, or the same as a raw line list for the
+ * shell. commands[] and keys[] are the only lists. */
+static void helptext(const char *verb, GString *g) {
+    size_t i, j, n;
+    char *t;
+    if (verb && *verb) {
+        n = strlen(verb);
+        for (i = 0; i < LENGTH(commands); i++)
+            if (!strcmp(commands[i].name, verb)) {
+                g_string_append_printf(g, "%s\n", commands[i].summary);
+                for (j = 0; j < LENGTH(keys); j++)
+                    if (!strncmp(keys[j].cmd, verb, n) && (!keys[j].cmd[n] || keys[j].cmd[n] == ' '))
+                        g_string_append_printf(g, "  key %s\n", keys[j].keys);
+                return;
+            }
+        g_string_append_printf(g, "no such command: %s\n", verb);
+        return;
+    }
+    g_string_append_printf(g,
+                           "hweb %s — a vim-like browser: one window per "
+                           "process, keys in normal mode, commands\n"
+                           "everywhere else (: prompt, stdin, `hwebc`). "
+                           "%zu verbs, %zu keys; settings in config.h.\n",
+                           HWEB_VERSION, LENGTH(commands), LENGTH(keys));
+    g_string_append(g, "keys:\n");
+    for (i = 0; i < LENGTH(keys); i++) {
+        t = g_strdup_printf("%-6s", keys[i].keys[0] == ' ' && !keys[i].keys[1] ? "space" : keys[i].keys);
+        g_string_append_printf(g, "  %s %s\n", t, keys[i].cmd);
+        g_free(t);
+    }
+    g_string_append(g, "commands: (raw: the rest of the line is one "
+                       "argument; --wait holds the reply for a navigation)\n");
+    for (i = 0; i < LENGTH(commands); i++)
+        g_string_append_printf(g, "  %s\n", commands[i].summary);
+    g_string_append(g, "driving windows from the shell: hwebc -h; "
+                       "python: import hweb\n");
+}
+
+/* :help shows the text above the entry the way completion does; typing
+ * anything (the entry's changed signal) clears it again */
+static void showhelp(const char *text) {
+    GString *m = g_string_new(NULL);
+    char **lines = g_strsplit(text, "\n", -1), **l;
+    unsigned i = 0;
+    for (l = lines; *l && i < helplines; l++, i++) {
+        char *e = g_markup_escape_text(*l, -1);
+        g_string_append_printf(m, "%s%s", i ? "\n" : "", e);
+        g_free(e);
+    }
+    gtk_label_set_markup(GTK_LABEL(complbl), m->str);
+    gtk_widget_show(complbl);
+    g_string_free(m, TRUE);
+    g_strfreev(lines);
+}
+
+/* help [VERB]: the whole surface, or one verb with its keys */
+static void c_help(Req *r, Args *a) {
+    GString *g = g_string_new(NULL), *j = g_string_new(NULL);
+    char *nl;
+    helptext(pos(a, 0), g);
+    g_string_append(j, "{\"type\":\"help\",\"text\":");
+    jqg(j, g->str);
+    g_string_append_c(j, '}');
+    nl = strchr(g->str, '\n'); /* the status bar keeps room for the page */
+    if (nl)
+        *nl = 0;
+    setstatus(g->str);
+    if (mode == PROMPT && nl) { /* from the : prompt: show it in full */
+        *nl = '\n';
+        compquiet = 1;
+        compclear();
+        showhelp(g->str);
+        compquiet = 0;
+    }
+    reply(r, j->str);
+    g_string_free(g, TRUE);
+    g_string_free(j, TRUE);
+}
 
 static void cmdreq(Req *r, const char *line) {
     Args a;
@@ -1889,21 +2050,18 @@ static void complete(int dir) {
             t += n;
             while (*t == ' ')
                 t++;
-            if (strcmp(verb, "open") && strcmp(verb, "tab") &&
-                strcmp(verb, "private") && strcmp(verb, "nav")) {
+            if (strcmp(verb, "open") && strcmp(verb, "tab") && strcmp(verb, "private") && strcmp(verb, "nav")) {
                 compclear();
                 return;
             }
             h = histmatch(t, compmax * 5);
             for (i = 0; i < h->len; i++) {
-                char *line = g_ptr_array_index(h, i),
-                     *title = strchr(line, '\t');
+                char *line = g_ptr_array_index(h, i), *title = strchr(line, '\t');
                 if (title)
                     *title++ = 0;
                 char disp[4096];
                 snprintf(buf, sizeof buf, ":%s %s", verb, line);
-                snprintf(disp, sizeof disp, "%s%s%s", line,
-                         title && *title ? "  " : "", title ? title : "");
+                snprintf(disp, sizeof disp, "%s%s%s", line, title && *title ? "  " : "", title ? title : "");
                 compadd(buf, disp);
             }
             g_ptr_array_free(h, TRUE);
@@ -1931,8 +2089,7 @@ static void expand(const char *in, char *out, size_t n) {
             else if (*in == 't')
                 s = webkit_web_view_get_title(WEBKIT_WEB_VIEW(view));
             else if (*in == 'c')
-                s = clip = gtk_clipboard_wait_for_text(
-                    gtk_clipboard_get(GDK_SELECTION_CLIPBOARD));
+                s = clip = gtk_clipboard_wait_for_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD));
             else
                 g_string_append_c(g, '%');
             if (s)
@@ -1949,16 +2106,13 @@ static void keytoken(GdkEventKey *e, char *buf, size_t n) {
     /* the raw state has Mod4, not the virtual SUPER bit; translate first */
     GdkModifierType state = e->state;
     guint mods;
-    gdk_keymap_add_virtual_modifiers(
-        gdk_keymap_get_for_display(gdk_display_get_default()), &state);
+    gdk_keymap_add_virtual_modifiers(gdk_keymap_get_for_display(gdk_display_get_default()), &state);
     mods = state & gtk_accelerator_get_default_mod_mask() & ~GDK_SHIFT_MASK;
     gunichar u = gdk_keyval_to_unicode(e->keyval);
     if (mods & GDK_CONTROL_MASK)
-        snprintf(buf, n, "<C-%s>",
-                 gdk_keyval_name(gdk_keyval_to_lower(e->keyval)));
+        snprintf(buf, n, "<C-%s>", gdk_keyval_name(gdk_keyval_to_lower(e->keyval)));
     else if (mods & GDK_MOD1_MASK)
-        snprintf(buf, n, "<M-%s>",
-                 gdk_keyval_name(gdk_keyval_to_lower(e->keyval)));
+        snprintf(buf, n, "<M-%s>", gdk_keyval_name(gdk_keyval_to_lower(e->keyval)));
     else if (mods & GDK_SUPER_MASK)
         /* keyval keeps its case, so <D-b> and <D-B> (shift) differ */
         snprintf(buf, n, "<D-%s>", gdk_keyval_name(e->keyval));
@@ -1985,9 +2139,7 @@ static gboolean keypress(GtkWidget *w, GdkEventKey *e, gpointer data) {
             return TRUE;
         }
         if (e->keyval == GDK_KEY_Tab || e->keyval == GDK_KEY_ISO_Left_Tab) {
-            complete(e->keyval == GDK_KEY_Tab && !(e->state & GDK_SHIFT_MASK)
-                         ? 1
-                         : -1);
+            complete(e->keyval == GDK_KEY_Tab && !(e->state & GDK_SHIFT_MASK) ? 1 : -1);
             return TRUE;
         }
         return FALSE;
@@ -2012,6 +2164,18 @@ static gboolean keypress(GtkWidget *w, GdkEventKey *e, gpointer data) {
         break;
     }
 
+    if (askcmd[0]) { /* a [y/n] question in the status bar */
+        char c[64];
+        snprintf(c, sizeof c, "%s", askcmd);
+        askcmd[0] = 0;
+        setstatus(NULL);
+        if (!strcmp(tok, "y")) {
+            cmd(c);
+            return TRUE;
+        }
+        if (!strcmp(tok, "n") || !strcmp(tok, "<Escape>"))
+            return TRUE;
+    }
     if (strlen(pending) + strlen(tok) >= sizeof pending)
         pending[0] = 0;
     strcat(pending, tok);
@@ -2049,13 +2213,12 @@ static void entrychanged(GtkEditable *en, gpointer data) {
     const char *t = gtk_entry_get_text(GTK_ENTRY(en));
     (void)data;
     if (!compquiet)
-        compclear();
+        compclear(); /* also clears a `:help` list: typing dismisses it */
     if (t[0] == '/')
         find(t + 1, 0);
 }
 
-static void message(WebKitUserContentManager *m, WebKitJavascriptResult *r,
-                    gpointer data) {
+static void message(WebKitUserContentManager *m, WebKitJavascriptResult *r, gpointer data) {
     JSCValue *v = webkit_javascript_result_get_js_value(r);
     char *s = jsc_value_to_string(v);
     (void)m, (void)data;
@@ -2076,11 +2239,13 @@ static void message(WebKitUserContentManager *m, WebKitJavascriptResult *r,
             if (sp)
                 *sp = 0;
             spawn(rest + 4, 0, sp ? sp + 1 : "");
-        }
-        else if ((!strncmp(rest, "yank ", 5) && rest[5]) ||
-                 (!strncmp(rest, "download ", 9) && rest[9]))
+        } else if (!strncmp(rest, "yank ", 5) && rest[5])
             cmd(rest); /* the hint action is the command verb */
-        else if (!strcmp(rest, "none"))
+        else if (!strncmp(rest, "download ", 9) && rest[9]) {
+            char line[8300], q[8200]; /* download is tokenized: quote */
+            snprintf(line, sizeof line, "download %s", jq(q, sizeof q, rest + 9));
+            cmd(line);
+        } else if (!strcmp(rest, "none"))
             setstatus("no hints");
     } else
         ev("msg %s", s);
@@ -2102,35 +2267,154 @@ static void loadchanged(WebKitWebView *v, WebKitLoadEvent e, gpointer data) {
     (void)data;
     switch (e) {
     case WEBKIT_LOAD_STARTED:
+        if (substpend == 2)
+            break; /* the html load of the file, reported once already */
         ev("load started %s", webkit_web_view_get_uri(v));
         histflush(webkit_web_view_get_title(v), 1);
         waitload(e, "");
         break;
     case WEBKIT_LOAD_COMMITTED:
+        substpend = 0;
+        guessed[0] = 0;
         ev("load committed %s", webkit_web_view_get_uri(v));
         setstatus(NULL);
         break;
     case WEBKIT_LOAD_FINISHED:
+        if (substpend == 2)
+            break; /* the refused load's, of the page before */
+        if (downgrading) {
+            downgrading = 0;
+            break; /* the failed https load's; http:// follows */
+        }
         ev("load finished %s", webkit_web_view_get_uri(v));
         setstatus(NULL);
         g_free(histpending);
         histpending = g_strdup(webkit_web_view_get_uri(v));
         histflush(webkit_web_view_get_title(v), 0);
         waitload(e, "");
+        dlsettle(NULL);
         break;
     default:
         break;
     }
 }
 
-static gboolean loadfailed(WebKitWebView *v, WebKitLoadEvent e, const char *uri,
-                           GError *err, gpointer data) {
-    char buf[1200], q[1024];
-    (void)v, (void)e, (void)data;
-    if (g_error_matches(err, WEBKIT_NETWORK_ERROR,
-                        WEBKIT_NETWORK_ERROR_CANCELLED))
+/* is host, or a parent domain of it, in tlstrust[] or <data>/tlstrust? */
+static int tlstrusted(const char *host) {
+    size_t i, n, m = strlen(host);
+    const char *t;
+    for (i = 0; i < trusted->len; i++) {
+        t = trusted->pdata[i];
+        n = strlen(t);
+        if (m >= n && !strcmp(host + m - n, t) && (m == n || host[m - n - 1] == '.'))
+            return 1;
+    }
+    return 0;
+}
+
+static gboolean tlsretry(gpointer data) {
+    (void)data;
+    webkit_web_view_load_uri(V, baduri);
+    return G_SOURCE_REMOVE;
+}
+
+/* is uri the guessed url, as WebKit reports it (a "/" added to a bare host)? */
+static int isguessed(const char *uri) {
+    size_t n = strlen(guessed);
+    return n && !strncmp(uri, guessed, n) && (!uri[n] || !strcmp(uri + n, "/"));
+}
+
+static gboolean downgrade(gpointer u) {
+    webkit_web_view_load_uri(V, u);
+    g_free(u);
+    return G_SOURCE_REMOVE;
+}
+
+/* emitted before load-failed when the server certificate was refused: keep
+ * the certificate and host so tlsaccept can allow exactly this one — or,
+ * for a host in tlstrust[], allow it now and load again (TRUE: no failure) */
+static gboolean tlsfailed(WebKitWebView *v, const char *uri, GTlsCertificate *cert, GTlsCertificateFlags fl, gpointer data) {
+    GUri *u = g_uri_parse(uri, G_URI_FLAGS_NONE, NULL);
+    (void)v, (void)fl, (void)data;
+    if (badcert)
+        g_object_unref(badcert);
+    badcert = g_object_ref(cert);
+    snprintf(badhost, sizeof badhost, "%s", u && g_uri_get_host(u) ? g_uri_get_host(u) : "");
+    snprintf(baduri, sizeof baduri, "%s", uri);
+    if (u)
+        g_uri_unref(u);
+    if (!badhost[0] || !tlstrusted(badhost))
         return FALSE;
-    snprintf(buf, sizeof buf, "load failed: %s", err->message);
+    webkit_web_context_allow_tls_certificate_for_host(webctx, badcert, badhost);
+    ev("tlsaccept %s", badhost);
+    g_idle_add(tlsretry, NULL);
+    return TRUE;
+}
+
+/* the trusted hosts: tlstrust[] from config.h plus the lines of
+ * <data>/tlstrust */
+static void tlsload(void) {
+    char line[256];
+    size_t i;
+    FILE *f;
+    trusted = g_ptr_array_new();
+    for (i = 0; i < sizeof tlstrust / sizeof *tlstrust; i++)
+        g_ptr_array_add(trusted, (char *)tlstrust[i]);
+    if (!(f = fopen(tlsfile, "r")))
+        return;
+    while (fgets(line, sizeof line, f)) {
+        g_strstrip(line);
+        if (line[0] && line[0] != '#')
+            g_ptr_array_add(trusted, g_strdup(line));
+    }
+    fclose(f);
+}
+
+static gboolean loadfailed(WebKitWebView *v, WebKitLoadEvent e, const char *uri, GError *err, gpointer data) {
+    char buf[1200], q[1024];
+    (void)e, (void)data;
+    if (substpend == 1 && !strcmp(uri, subst)) {
+        char u[4096], *path, *src = NULL;
+        snprintf(u, sizeof u, "%s", uri);
+        u[strcspn(u, "?#")] = 0;
+        path = g_filename_from_uri(u, NULL, NULL);
+        substpend = path && g_file_get_contents(path, &src, NULL, NULL) ? 2 : 0;
+        /* from inside this handler, so that a back/forward traversal to the
+         * page keeps its history entry (WebKit treats the alternate content
+         * as a reload of the failed load); read as UTF-8 */
+        if (substpend)
+            webkit_web_view_load_alternate_html(v, src, uri, uri);
+        g_free(path), g_free(src);
+        if (substpend)
+            return FALSE;
+    }
+    if (g_error_matches(err, WEBKIT_NETWORK_ERROR, WEBKIT_NETWORK_ERROR_CANCELLED))
+        return FALSE;
+    if (g_error_matches(err, WEBKIT_POLICY_ERROR, WEBKIT_POLICY_ERROR_FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE)) {
+        /* the response is being downloaded instead (`download started`
+         * follows): the navigation is over, not failed */
+        waitload(WEBKIT_LOAD_FINISHED, "\"download\":true,");
+        return FALSE;
+    }
+    if (isguessed(uri) && err->domain != G_RESOLVER_ERROR && !g_error_matches(err, G_TLS_ERROR, G_TLS_ERROR_BAD_CERTIFICATE)) {
+        /* the scheme was ours, not the user's (tourl guessed https:// for a
+         * bare host) and nothing speaks https there — connection refused,
+         * or a plain-http server that fails the handshake: try http://. A
+         * refused certificate is a real https server, that one is asked
+         * about; a name that does not resolve is not helped by a scheme */
+        char *u = g_strconcat("http://", guessed + 8, NULL);
+        guessed[0] = 0;
+        downgrading = 1;
+        snprintf(buf, sizeof buf, "no https: %s", u);
+        setstatus(buf);
+        g_idle_add(downgrade, u);
+        return TRUE;
+    }
+    if (badcert && g_error_matches(err, G_TLS_ERROR, G_TLS_ERROR_BAD_CERTIFICATE)) {
+        snprintf(buf, sizeof buf, "%s — trust %s? [y/n]", err->message, badhost);
+        snprintf(askcmd, sizeof askcmd, "tlsaccept");
+    } else
+        snprintf(buf, sizeof buf, "load failed: %s", err->message);
     setstatus(buf);
     ev("load failed %s %s", uri, err->message);
     snprintf(buf, sizeof buf, "\"failed\":%s,", jq(q, sizeof q, err->message));
@@ -2143,8 +2427,7 @@ static void progress(GObject *o, GParamSpec *p, gpointer data) {
     char buf[4096];
     (void)p, (void)data;
     if (d < 1.0) {
-        snprintf(buf, sizeof buf, "[%d%%] %s", (int)(d * 100),
-                 webkit_web_view_get_uri(WEBKIT_WEB_VIEW(o)));
+        snprintf(buf, sizeof buf, "[%d%%] %s", (int)(d * 100), webkit_web_view_get_uri(WEBKIT_WEB_VIEW(o)));
         setstatus(buf);
     } else
         setstatus(NULL);
@@ -2155,25 +2438,23 @@ static void titlechanged(GObject *o, GParamSpec *p, gpointer data) {
     const char *t = webkit_web_view_get_title(WEBKIT_WEB_VIEW(view));
     updatetitle();
     ev("title %s", t ? t : "");
-    if (histpending &&
-        !strcmp(histpending, webkit_web_view_get_uri(WEBKIT_WEB_VIEW(view))))
+    if (histpending && !strcmp(histpending, webkit_web_view_get_uri(WEBKIT_WEB_VIEW(view))))
         histflush(t, 0);
 }
 
 static void urichanged(GObject *o, GParamSpec *p, gpointer data) {
     (void)o, (void)p, (void)data;
+    if (substpend)
+        return; /* the refused load falling back to the page before */
     updatetitle();
     setstatus(NULL);
     ev("uri %s", webkit_web_view_get_uri(WEBKIT_WEB_VIEW(view)));
 }
 
-static void hover(WebKitWebView *v, WebKitHitTestResult *h, guint mods,
-                  gpointer data) {
+static void hover(WebKitWebView *v, WebKitHitTestResult *h, guint mods, gpointer data) {
     (void)v, (void)mods, (void)data;
     g_free(hoveruri);
-    hoveruri = webkit_hit_test_result_context_is_link(h)
-                   ? g_strdup(webkit_hit_test_result_get_link_uri(h))
-                   : NULL;
+    hoveruri = webkit_hit_test_result_context_is_link(h) ? g_strdup(webkit_hit_test_result_get_link_uri(h)) : NULL;
     setstatus(NULL);
     ev("hover %s", hoveruri ? hoveruri : "");
 }
@@ -2200,20 +2481,16 @@ static void popuptitle(GObject *o, GParamSpec *p, gpointer w) {
 
 /* new-window requests: a real click gets its own hweb process, a
  * scripted window.open gets an opener-linked popup in this one */
-static GtkWidget *create(WebKitWebView *v, WebKitNavigationAction *a,
-                         gpointer data) {
+static GtkWidget *create(WebKitWebView *v, WebKitNavigationAction *a, gpointer data) {
     GtkWidget *w, *pv;
     (void)data;
 
     if (webkit_navigation_action_get_mouse_button(a)) {
-        spawn(
-            webkit_uri_request_get_uri(webkit_navigation_action_get_request(a)),
-            0, "");
+        spawn(webkit_uri_request_get_uri(webkit_navigation_action_get_request(a)), 0, "");
         return NULL;
     }
     pv = webkit_web_view_new_with_related_view(v);
-    webkit_web_view_set_settings(WEBKIT_WEB_VIEW(pv),
-                                 webkit_web_view_get_settings(v));
+    webkit_web_view_set_settings(WEBKIT_WEB_VIEW(pv), webkit_web_view_get_settings(v));
     w = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_default_size(GTK_WINDOW(w), 600, 700);
     gtk_window_set_role(GTK_WINDOW(w), "popup");
@@ -2222,24 +2499,18 @@ static GtkWidget *create(WebKitWebView *v, WebKitNavigationAction *a,
     g_signal_connect(pv, "ready-to-show", G_CALLBACK(popupready), w);
     g_signal_connect(pv, "close", G_CALLBACK(popupclose), w);
     g_signal_connect(pv, "notify::title", G_CALLBACK(popuptitle), w);
-    ev("popup %s",
-       webkit_uri_request_get_uri(webkit_navigation_action_get_request(a)));
+    ev("popup %s", webkit_uri_request_get_uri(webkit_navigation_action_get_request(a)));
     return pv;
 }
 
 /* mic/camera/screen requests are granted (that is what the device is
  * for); everything else keeps WebKit's default refusal */
-static gboolean permission(WebKitWebView *v, WebKitPermissionRequest *r,
-                           gpointer data) {
+static gboolean permission(WebKitWebView *v, WebKitPermissionRequest *r, gpointer data) {
     (void)v, (void)data;
     if (WEBKIT_IS_USER_MEDIA_PERMISSION_REQUEST(r)) {
-        WebKitUserMediaPermissionRequest *m =
-            WEBKIT_USER_MEDIA_PERMISSION_REQUEST(r);
-        ev("permission media%s%s%s",
-           webkit_user_media_permission_is_for_audio_device(m) ? " audio" : "",
-           webkit_user_media_permission_is_for_video_device(m) ? " video" : "",
-           webkit_user_media_permission_is_for_display_device(m) ? " display"
-                                                                 : "");
+        WebKitUserMediaPermissionRequest *m = WEBKIT_USER_MEDIA_PERMISSION_REQUEST(r);
+        ev("permission media%s%s%s", webkit_user_media_permission_is_for_audio_device(m) ? " audio" : "",
+           webkit_user_media_permission_is_for_video_device(m) ? " video" : "", webkit_user_media_permission_is_for_display_device(m) ? " display" : "");
         webkit_permission_request_allow(r);
         return TRUE;
     }
@@ -2250,70 +2521,194 @@ static gboolean permission(WebKitWebView *v, WebKitPermissionRequest *r,
     return FALSE;
 }
 
-static gboolean policy(WebKitWebView *v, WebKitPolicyDecision *d,
-                       WebKitPolicyDecisionType t, gpointer data) {
+/* does uri name a local .html/.htm file? */
+static int localhtml(const char *uri) {
+    char u[4096];
+    if (strncmp(uri, "file://", 7))
+        return 0;
+    snprintf(u, sizeof u, "%s", uri);
+    u[strcspn(u, "?#")] = 0;
+    return g_str_has_suffix(u, ".html") || g_str_has_suffix(u, ".htm");
+}
+
+static gboolean policy(WebKitWebView *v, WebKitPolicyDecision *d, WebKitPolicyDecisionType t, gpointer data) {
     (void)v, (void)data;
     if (t == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION) {
-        WebKitNavigationAction *a =
-            webkit_navigation_policy_decision_get_navigation_action(
-                WEBKIT_NAVIGATION_POLICY_DECISION(d));
+        WebKitNavigationAction *a = webkit_navigation_policy_decision_get_navigation_action(WEBKIT_NAVIGATION_POLICY_DECISION(d));
         /* ctrl+click or middle-click a link: new hweb window */
-        if (webkit_navigation_action_get_navigation_type(a) ==
-                WEBKIT_NAVIGATION_TYPE_LINK_CLICKED &&
-            (webkit_navigation_action_get_mouse_button(a) == 2 ||
-             (webkit_navigation_action_get_modifiers(a) & GDK_CONTROL_MASK))) {
-            spawn(webkit_uri_request_get_uri(
-                      webkit_navigation_action_get_request(a)),
-                  0, refererof(a));
+        if (webkit_navigation_action_get_navigation_type(a) == WEBKIT_NAVIGATION_TYPE_LINK_CLICKED &&
+            (webkit_navigation_action_get_mouse_button(a) == 2 || (webkit_navigation_action_get_modifiers(a) & GDK_CONTROL_MASK))) {
+            spawn(webkit_uri_request_get_uri(webkit_navigation_action_get_request(a)), 0, refererof(a));
             webkit_policy_decision_ignore(d);
             return TRUE;
         }
     }
     if (t == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
-        WebKitNavigationAction *a =
-            webkit_navigation_policy_decision_get_navigation_action(
-                WEBKIT_NAVIGATION_POLICY_DECISION(d));
+        WebKitNavigationAction *a = webkit_navigation_policy_decision_get_navigation_action(WEBKIT_NAVIGATION_POLICY_DECISION(d));
         /* clicks get their own process; scripted requests fall through
          * to the default policy so ::create makes an opener popup */
         if (webkit_navigation_action_get_mouse_button(a)) {
-            spawn(webkit_uri_request_get_uri(
-                      webkit_navigation_action_get_request(a)),
-                  0, refererof(a));
+            spawn(webkit_uri_request_get_uri(webkit_navigation_action_get_request(a)), 0, refererof(a));
             webkit_policy_decision_ignore(d);
             return TRUE;
         }
         return FALSE;
     }
-    if (t == WEBKIT_POLICY_DECISION_TYPE_RESPONSE &&
-        !webkit_response_policy_decision_is_mime_type_supported(
-            WEBKIT_RESPONSE_POLICY_DECISION(d))) {
-        webkit_policy_decision_download(d);
-        return TRUE;
+    if (t == WEBKIT_POLICY_DECISION_TYPE_RESPONSE) {
+        WebKitResponsePolicyDecision *rd = WEBKIT_RESPONSE_POLICY_DECISION(d);
+        WebKitURIResponse *resp = webkit_response_policy_decision_get_response(rd);
+        const char *uri = webkit_uri_response_get_uri(resp);
+        const char *mime = webkit_uri_response_get_mime_type(resp);
+        /* a local .html file whose root is <html xmlns=...> (mail templates,
+         * MJML output) is sniffed as xhtml by GLib, and the XML parser dies
+         * on its first unclosed tag: serve it as the html its name says, as
+         * every other browser does. The refused load fails at once, and
+         * loadfailed() loads the file's text in its place */
+        if (webkit_response_policy_decision_is_main_frame_main_resource(rd) && mime && !strcmp(mime, "application/xhtml+xml") && localhtml(uri)) {
+            snprintf(subst, sizeof subst, "%s", uri);
+            substpend = 1;
+            webkit_policy_decision_ignore(d);
+            return TRUE;
+        }
+        if (!webkit_response_policy_decision_is_mime_type_supported(rd)) {
+            webkit_policy_decision_download(d);
+            return TRUE;
+        }
     }
     return FALSE;
 }
 
+/* dir/name, or dir/name (N).ext for the first N that is not taken yet:
+ * a download never overwrites (unless --out named the file) */
+static char *dlunique(const char *dir, const char *name) {
+    char *path = g_build_filename(dir, name, NULL), base[256];
+    const char *ext;
+    int n;
+    if (!g_file_test(path, G_FILE_TEST_EXISTS))
+        return path;
+    ext = strrchr(name, '.');
+    if (!ext || ext == name)
+        ext = name + strlen(name);
+    snprintf(base, sizeof base, "%.*s", (int)(ext - name), name);
+    for (n = 1;; n++) {
+        char nm[300];
+        g_free(path);
+        snprintf(nm, sizeof nm, "%s (%d)%s", base, n, ext);
+        path = g_build_filename(dir, nm, NULL);
+        if (!g_file_test(path, G_FILE_TEST_EXISTS))
+            return path;
+    }
+}
+
+/* the file: downloaddir/<suggested name>, made unique; with --out, PATH
+ * itself (overwritten) or, for a directory, the name inside it */
 static gboolean dldest(WebKitDownload *dl, const char *name, gpointer data) {
-    char *dir = expandhome(downloaddir), *path, *uri;
+    const char *out = g_object_get_data(G_OBJECT(dl), "out");
+    Download *d = dlrow(dl);
+    char *dir, *path, *uri, sane[256];
+    size_t i = 0;
     (void)data;
-    g_mkdir_with_parents(dir, 0755);
-    path = g_build_filename(dir, *name ? name : "download", NULL);
+    for (; name && *name && i < sizeof sane - 1; name++)
+        sane[i++] = *name == '/' ? '_' : *name; /* no escaping the dir */
+    sane[i] = 0;
+    if (!i)
+        strcpy(sane, "download");
+    if (out && *out && (out[strlen(out) - 1] == '/' || g_file_test(out, G_FILE_TEST_IS_DIR))) {
+        g_mkdir_with_parents(out, 0755);
+        path = dlunique(out, sane);
+    } else if (out && *out) {
+        dir = g_path_get_dirname(out);
+        g_mkdir_with_parents(dir, 0755);
+        g_free(dir);
+        path = g_strdup(out);
+        webkit_download_set_allow_overwrite(dl, TRUE);
+    } else {
+        dir = expandhome(downloaddir);
+        g_mkdir_with_parents(dir, 0755);
+        path = dlunique(dir, sane);
+        g_free(dir);
+    }
     uri = g_filename_to_uri(path, NULL, NULL);
     webkit_download_set_destination(dl, uri);
+    if (d)
+        snprintf(d->path, sizeof d->path, "%s", path);
     ev("download started %s", path);
-    g_free(dir), g_free(path), g_free(uri);
+    g_free(path), g_free(uri);
     return TRUE;
 }
 
-static void dldone(WebKitDownload *dl, gpointer data) {
-    (void)data;
-    ev("download finished %s", webkit_download_get_destination(dl));
-    setstatus("download finished");
+static void dlprogress(GObject *o, GParamSpec *p, gpointer data) {
+    WebKitDownload *dl = WEBKIT_DOWNLOAD(o);
+    Download *d = dlrow(dl);
+    int pct = (int)(webkit_download_get_estimated_progress(dl) * 100);
+    char buf[300], *name;
+    (void)p, (void)data;
+    if (!d || d->state != DL_ACTIVE || pct == d->pct)
+        return;
+    d->pct = pct;
+    name = g_path_get_basename(d->path);
+    snprintf(buf, sizeof buf, "\xe2\x86\x93 %s %d%%", name, pct);
+    setstatus(buf);
+    g_free(name);
 }
 
+static void dlfailed(WebKitDownload *dl, GError *err, gpointer data) {
+    Download *d = dlrow(dl);
+    char buf[300];
+    (void)data;
+    if (d) {
+        d->state = DL_FAILED;
+        snprintf(d->error, sizeof d->error, "%s", err->message);
+    }
+    ev("download failed %s %s", !d ? "" : d->path[0] ? d->path : d->url, err->message);
+    snprintf(buf, sizeof buf, "download failed: %s", err->message);
+    setstatus(buf);
+    if (d && d->req) {
+        replyerr(d->req, "download failed: %s", err->message);
+        d->req = NULL;
+    }
+}
+
+/* emitted last, after `failed` too: only a download that did not fail
+ * is finished here */
+static void dldone(WebKitDownload *dl, gpointer data) {
+    Download *d = dlrow(dl);
+    char buf[300], qu[4200], qp[4200], *name;
+    (void)data;
+    if (d && d->state == DL_ACTIVE) {
+        d->state = DL_DONE;
+        d->size = webkit_download_get_received_data_length(dl);
+        ev("download finished %s", d->path);
+        name = g_path_get_basename(d->path);
+        snprintf(buf, sizeof buf, "saved %s", name);
+        setstatus(buf);
+        g_free(name);
+        if (d->req) {
+            replyf(d->req,
+                   "{\"type\":\"downloaded\",\"url\":%s,\"path\":%s,"
+                   "\"size\":%llu}",
+                   jq(qu, sizeof qu, d->url), jq(qp, sizeof qp, d->path), (unsigned long long)d->size);
+            d->req = NULL;
+        }
+    }
+    dlsettle(NULL);
+}
+
+/* every download of the context, ours or the page's: give it a row */
 static void dlstarted(WebKitWebContext *c, WebKitDownload *dl, gpointer data) {
+    Download *d = &dls[(ndls + 1) % LENGTH(dls)];
     (void)c, (void)data;
+    if (d->req) /* the ring caught up with a --wait still held */
+        replyerr(d->req, "download lost");
+    memset(d, 0, sizeof *d);
+    d->id = ++ndls;
+    d->pct = -1;
+    d->req = g_object_get_data(G_OBJECT(dl), "req"); /* download --wait */
+    snprintf(d->url, sizeof d->url, "%s", webkit_uri_request_get_uri(webkit_download_get_request(dl)));
+    g_object_set_data(G_OBJECT(dl), "dlid", GINT_TO_POINTER(d->id));
     g_signal_connect(dl, "decide-destination", G_CALLBACK(dldest), NULL);
+    g_signal_connect(dl, "notify::estimated-progress", G_CALLBACK(dlprogress), NULL);
+    g_signal_connect(dl, "failed", G_CALLBACK(dlfailed), NULL);
     g_signal_connect(dl, "finished", G_CALLBACK(dldone), NULL);
 }
 
@@ -2332,8 +2727,7 @@ static gboolean stdinline(GIOChannel *ch, GIOCondition c, gpointer data) {
     char *line = NULL;
     gsize n;
     (void)data;
-    if (c & G_IO_IN && g_io_channel_read_line(ch, &line, &n, NULL, NULL) ==
-                           G_IO_STATUS_NORMAL) {
+    if (c & G_IO_IN && g_io_channel_read_line(ch, &line, &n, NULL, NULL) == G_IO_STATUS_NORMAL) {
         Req *r;
         g_strchomp(line);
         if ((r = reqnew(SINK_STDOUT)))
@@ -2361,8 +2755,7 @@ static void sockdir(char *dst, size_t n) {
     while ((e = readdir(d))) {
         int pid;
         char p[512];
-        if (sscanf(e->d_name, "%d.sock", &pid) == 1 && kill(pid, 0) < 0 &&
-            errno == ESRCH) {
+        if (sscanf(e->d_name, "%d.sock", &pid) == 1 && kill(pid, 0) < 0 && errno == ESRCH) {
             snprintf(p, sizeof p, "%s/%s", dst, e->d_name);
             unlink(p);
         }
@@ -2381,8 +2774,7 @@ static gboolean sockaccept(GIOChannel *ch, GIOCondition c, gpointer data) {
         return TRUE;
     fcntl(fd, F_SETFD, FD_CLOEXEC);
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    while (tot < (ssize_t)sizeof buf - 1 &&
-           (n = read(fd, buf + tot, sizeof buf - 1 - tot)) > 0) {
+    while (tot < (ssize_t)sizeof buf - 1 && (n = read(fd, buf + tot, sizeof buf - 1 - tot)) > 0) {
         tot += n;
         if (memchr(buf + tot - n, '\n', (size_t)n))
             break;
@@ -2408,9 +2800,7 @@ static void listensock(void) {
     }
     memcpy(sa.sun_path, sockpath, strlen(sockpath) + 1);
     unlink(sockpath); /* a dead window with our pid */
-    if ((lsock = socket(AF_UNIX, SOCK_STREAM, 0)) < 0 ||
-        bind(lsock, (struct sockaddr *)&sa, sizeof sa) < 0 ||
-        listen(lsock, 8) < 0) {
+    if ((lsock = socket(AF_UNIX, SOCK_STREAM, 0)) < 0 || bind(lsock, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(lsock, 8) < 0) {
         fprintf(stderr, "hweb: cannot listen on %s\n", sockpath);
         sockpath[0] = 0;
         return;
@@ -2449,30 +2839,20 @@ static void loadscripts(void) {
 
 /* messages from the extension: "blocked" carries the url of a cancelled
  * request */
-static gboolean usermessage(WebKitWebView *v, WebKitUserMessage *m,
-                            gpointer data) {
+static gboolean usermessage(WebKitWebView *v, WebKitUserMessage *m, gpointer data) {
     (void)v, (void)data;
     if (!strcmp(webkit_user_message_get_name(m), "blocked"))
-        ev("blocked %s",
-           g_variant_get_string(webkit_user_message_get_parameters(m), NULL));
+        ev("blocked %s", g_variant_get_string(webkit_user_message_get_parameters(m), NULL));
     return TRUE;
 }
 
 static WebKitWebContext *context(void) {
-    char *data = profile[0]
-                     ? g_strdup(profile)
-                     : g_build_filename(g_get_user_data_dir(), "hweb", NULL);
-    char *cache = profile[0]
-                      ? g_build_filename(profile, "cache", NULL)
-                      : g_build_filename(g_get_user_cache_dir(), "hweb", NULL);
+    char *data = profile[0] ? g_strdup(profile) : g_build_filename(g_get_user_data_dir(), "hweb", NULL);
+    char *cache = profile[0] ? g_build_filename(profile, "cache", NULL) : g_build_filename(g_get_user_cache_dir(), "hweb", NULL);
     char *cookies = g_build_filename(data, "cookies.sqlite", NULL);
-    WebKitWebsiteDataManager *dm =
-        private ? webkit_website_data_manager_new_ephemeral()
-                : webkit_website_data_manager_new("base-data-directory", data,
-                                                  "base-cache-directory", cache,
-                                                  NULL);
-    WebKitWebContext *ctx =
-        webkit_web_context_new_with_website_data_manager(dm);
+    WebKitWebsiteDataManager *dm = private ? webkit_website_data_manager_new_ephemeral()
+                                           : webkit_website_data_manager_new("base-data-directory", data, "base-cache-directory", cache, NULL);
+    WebKitWebContext *ctx = webctx = webkit_web_context_new_with_website_data_manager(dm);
     WebKitCookieManager *cm = webkit_web_context_get_cookie_manager(ctx);
     GVariantBuilder b;
     char *bl;
@@ -2481,11 +2861,11 @@ static WebKitWebContext *context(void) {
     g_mkdir_with_parents(data, 0700);
     /* private windows still read history for completion, just never write */
     histinit(g_build_filename(data, "history", NULL), histfilter);
+    snprintf(tlsfile, sizeof tlsfile, "%s/tlstrust", data);
+    tlsload();
     if (!private)
-        webkit_cookie_manager_set_persistent_storage(
-            cm, cookies, WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE);
-    webkit_cookie_manager_set_accept_policy(
-        cm, WEBKIT_COOKIE_POLICY_ACCEPT_NO_THIRD_PARTY);
+        webkit_cookie_manager_set_persistent_storage(cm, cookies, WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE);
+    webkit_cookie_manager_set_accept_policy(cm, WEBKIT_COOKIE_POLICY_ACCEPT_NO_THIRD_PARTY);
     webkit_web_context_set_preferred_languages(ctx, languages);
 
     g_variant_builder_init(&b, G_VARIANT_TYPE("a(ss)"));
@@ -2493,8 +2873,7 @@ static WebKitWebContext *context(void) {
         g_variant_builder_add(&b, "(ss)", headers[i].name, headers[i].value);
     webkit_web_context_set_web_extensions_directory(ctx, exedir);
     bl = expandhome(blocklist);
-    webkit_web_context_set_web_extensions_initialization_user_data(
-        ctx, g_variant_new("(@a(ss)s)", g_variant_builder_end(&b), bl));
+    webkit_web_context_set_web_extensions_initialization_user_data(ctx, g_variant_new("(@a(ss)s)", g_variant_builder_end(&b), bl));
     g_signal_connect(ctx, "download-started", G_CALLBACK(dlstarted), NULL);
 
     g_free(data), g_free(cache), g_free(cookies), g_free(bl);
@@ -2508,31 +2887,24 @@ static void setup(void) {
     WebKitUserScript *us;
 
     gtk_css_provider_load_from_data(css, statuscss, -1, NULL);
-    gtk_style_context_add_provider_for_screen(
-        gdk_screen_get_default(), GTK_STYLE_PROVIDER(css),
-        GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    gtk_style_context_add_provider_for_screen(gdk_screen_get_default(), GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
 
     ucm = webkit_user_content_manager_new();
-    g_signal_connect(ucm, "script-message-received::hweb", G_CALLBACK(message),
-                     NULL);
-    webkit_user_content_manager_register_script_message_handler_in_world(
-        ucm, "hweb", "hweb");
+    g_signal_connect(ucm, "script-message-received::hweb", G_CALLBACK(message), NULL);
+    webkit_user_content_manager_register_script_message_handler_in_world(ucm, "hweb", "hweb");
     webkit_user_content_manager_register_script_message_handler(ucm, "hweb");
-    us = webkit_user_script_new_for_world(
-        corejs, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
-        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, "hweb", NULL, NULL);
+    us = webkit_user_script_new_for_world(corejs, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, "hweb", NULL, NULL);
     webkit_user_content_manager_add_script(ucm, us);
     webkit_user_script_unref(us);
-    us = webkit_user_script_new_for_world(
-        autojs, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
-        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, "hweb", NULL, NULL);
+    us = webkit_user_script_new_for_world(autojs, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, "hweb", NULL, NULL);
     webkit_user_content_manager_add_script(ucm, us);
     webkit_user_script_unref(us);
 
-    view = g_object_new(WEBKIT_TYPE_WEB_VIEW, "web-context", context(),
-                        "user-content-manager", ucm, NULL);
+    view = g_object_new(WEBKIT_TYPE_WEB_VIEW, "web-context", context(), "user-content-manager", ucm, NULL);
     st = webkit_web_view_get_settings(WEBKIT_WEB_VIEW(view));
     webkit_settings_set_enable_developer_extras(st, TRUE);
+    if (useragent && *useragent)
+        webkit_settings_set_user_agent(st, useragent);
     webkit_settings_set_enable_smooth_scrolling(st, TRUE);
     webkit_settings_set_enable_write_console_messages_to_stdout(st, consolelog);
     webkit_settings_set_javascript_can_access_clipboard(st, TRUE);
@@ -2543,23 +2915,20 @@ static void setup(void) {
     webkit_settings_set_enable_media_stream(st, TRUE);
     webkit_settings_set_enable_webrtc(st, TRUE); /* needs a WebRTC build */
 
-    g_signal_connect(view, "user-message-received", G_CALLBACK(usermessage),
-                     NULL);
+    g_signal_connect(view, "user-message-received", G_CALLBACK(usermessage), NULL);
     g_signal_connect(view, "load-changed", G_CALLBACK(loadchanged), NULL);
     g_signal_connect(view, "permission-request", G_CALLBACK(permission), NULL);
     g_signal_connect(view, "load-failed", G_CALLBACK(loadfailed), NULL);
-    g_signal_connect(view, "notify::estimated-load-progress",
-                     G_CALLBACK(progress), NULL);
+    g_signal_connect(view, "load-failed-with-tls-errors", G_CALLBACK(tlsfailed), NULL);
+    g_signal_connect(view, "notify::estimated-load-progress", G_CALLBACK(progress), NULL);
     g_signal_connect(view, "notify::title", G_CALLBACK(titlechanged), NULL);
     g_signal_connect(view, "notify::uri", G_CALLBACK(urichanged), NULL);
     g_signal_connect(view, "mouse-target-changed", G_CALLBACK(hover), NULL);
     g_signal_connect(view, "create", G_CALLBACK(create), NULL);
     g_signal_connect(view, "context-menu", G_CALLBACK(ctxmenu), NULL);
     g_signal_connect(view, "decide-policy", G_CALLBACK(policy), NULL);
-    g_signal_connect(webkit_web_view_get_inspector(WEBKIT_WEB_VIEW(view)),
-                     "open-window", G_CALLBACK(inspectopen), NULL);
-    g_signal_connect(webkit_web_view_get_inspector(WEBKIT_WEB_VIEW(view)),
-                     "closed", G_CALLBACK(inspectclosed), NULL);
+    g_signal_connect(webkit_web_view_get_inspector(WEBKIT_WEB_VIEW(view)), "open-window", G_CALLBACK(inspectopen), NULL);
+    g_signal_connect(webkit_web_view_get_inspector(WEBKIT_WEB_VIEW(view)), "closed", G_CALLBACK(inspectclosed), NULL);
 
     modelbl = gtk_label_new("");
     urllbl = gtk_label_new("");
@@ -2619,6 +2988,13 @@ int main(int argc, char *argv[]) {
         puts("hweb " HWEB_VERSION);
         return 0;
     }
+    if (argc > 1 && (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help"))) {
+        GString *g = g_string_new(NULL);
+        helptext(NULL, g);
+        fputs(g->str, stdout);
+        g_string_free(g, TRUE);
+        return 0;
+    }
     /* the env carries privateness and the profile to t/T/F-spawned
      * windows, so windows opened from a private window are private too and
      * stay in the same profile; -p/-P set them for both this process and,
@@ -2631,8 +3007,7 @@ int main(int argc, char *argv[]) {
             private = 1;
             setenv("HWEB_PRIVATE", "1", 1);
         } else if (argv[1][1] == 'P' && argc > 2) {
-            char *p = expandhome(argv[2]),
-                 *abs = g_canonicalize_filename(p, NULL);
+            char *p = expandhome(argv[2]), *abs = g_canonicalize_filename(p, NULL);
             snprintf(profile, sizeof profile, "%s", abs);
             setenv("HWEB_PROFILE", profile, 1);
             g_free(p), g_free(abs);
@@ -2649,7 +3024,7 @@ int main(int argc, char *argv[]) {
         gdk_set_program_class("hweb");
     setup();
 
-    u = tourl(argc > 1 ? argv[1] : "");
+    u = tourlhere(argc > 1 ? argv[1] : "");
     /* opened by a click in another window: start the navigation as that
      * click, Referer and all (see spawn) */
     if (getenv("HWEB_REFERER") && *getenv("HWEB_REFERER")) {
