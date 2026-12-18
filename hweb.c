@@ -3016,6 +3016,13 @@ int main(int argc, char *argv[]) {
             break;
         argv++, argc--;
     }
+    /* WebKitGTK's DMABUF renderer fails against the NVIDIA binary
+     * driver ("Failed to create GBM buffer ...: Invalid argument") and
+     * leaves every page painted white; with that driver loaded, fall back
+     * to the shm renderer. A value already in the environment wins (0
+     * keeps the DMABUF renderer). */
+    if (!access("/sys/module/nvidia", F_OK))
+        setenv("WEBKIT_DISABLE_DMABUF_RENDERER", "1", 0);
     g_set_prgname("hweb");
     gtk_init(&argc, &argv);
     /* WM_CLASS: gtk_init capitalises the program name unless --class=NAME
