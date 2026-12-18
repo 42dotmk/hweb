@@ -2459,18 +2459,81 @@ static void hover(WebKitWebView *v, WebKitHitTestResult *h, guint mods, gpointer
     ev("hover %s", hoveruri ? hoveruri : "");
 }
 
-/* scripted popups (window.open): same-process windows related to their
- * opener, so window.opener/postMessage work and OAuth flows can hand
- * their result back. A bare webview in a plain window: no status bar,
- * no keymap, closes on window.close(). */
+/* scripted new windows (window.open, a hinted or script-clicked
+ * target=_blank link) come in two kinds, told apart the way other browsers
+ * choose between a popup and a tab: by whether the page asked for a
+ * window size. window.open(url, name, "width=500,height=600") is a real
+ * popup (an OAuth dialog): a bare webview in this process, related to its
+ * opener so window.opener/postMessage work and the flow can hand its
+ * result back; no status bar, no keymap, closes on window.close().
+ * Without a size it is a link in disguise and becomes a full hweb window
+ * of its own, as a clicked one does, at the price of its window.opener.
+ *
+ * The size is only known once the view exists, so create() always hands
+ * WebKit a related view; it stays hidden until its first navigation asks
+ * for a decision, and popuppolicy() then either spawns and drops it or
+ * shows it. A view opened blank (window.open() filled by
+ * document.write, or pointed somewhere later) shows at once and is
+ * still converted by its first real navigation. */
+enum { POPUPW = 602, POPUPH = 702 }; /* a size no page asks for, see popupready() */
+
 static void popupclose(WebKitWebView *pv, gpointer w) {
     (void)pv;
     gtk_widget_destroy(GTK_WIDGET(w));
 }
 
-static void popupready(WebKitWebView *pv, gpointer w) {
-    (void)pv;
+static gboolean popupdrop(gpointer w) {
+    gtk_widget_destroy(GTK_WIDGET(w));
+    return G_SOURCE_REMOVE;
+}
+
+static int blankuri(const char *u) {
+    return !u || !*u || !strncmp(u, "about:", 6) || !strncmp(u, "javascript:", 11);
+}
+
+static void popupshow(WebKitWebView *pv, gpointer w) {
+    if (gtk_widget_get_visible(GTK_WIDGET(w)))
+        return;
     gtk_widget_show_all(GTK_WIDGET(w));
+    ev("popup %s", (char *)g_object_get_data(G_OBJECT(pv), "uri"));
+}
+
+/* WebKit's window properties do not say whether the page gave features
+ * (the bars read the same either way), but the geometry does: it is the
+ * requested size, or our window's own when none was asked for */
+static void popupready(WebKitWebView *pv, gpointer w) {
+    GdkRectangle g;
+    webkit_window_properties_get_geometry(webkit_web_view_get_window_properties(pv), &g);
+    if (g.width != POPUPW || g.height != POPUPH) {
+        g_object_set_data(G_OBJECT(pv), "popup", pv);
+        gtk_window_resize(GTK_WINDOW(w), g.width, g.height);
+    }
+    if (g_object_get_data(G_OBJECT(pv), "popup") || blankuri(g_object_get_data(G_OBJECT(pv), "uri")))
+        popupshow(pv, w);
+}
+
+static gboolean popuppolicy(WebKitWebView *pv, WebKitPolicyDecision *d, WebKitPolicyDecisionType t, gpointer w) {
+    WebKitNavigationAction *a;
+    WebKitURIRequest *r;
+    const char *m;
+    if (t != WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION)
+        return FALSE;
+    a = webkit_navigation_policy_decision_get_navigation_action(WEBKIT_NAVIGATION_POLICY_DECISION(d));
+    r = webkit_navigation_action_get_request(a);
+    m = webkit_uri_request_get_http_method(r);
+    if (blankuri(webkit_uri_request_get_uri(r)))
+        return FALSE;
+    /* only the first real navigation, and only a plain GET: a new
+     * process cannot replay a form post */
+    if (!g_object_get_data(G_OBJECT(pv), "popup") && (!m || !strcmp(m, "GET"))) {
+        spawn(webkit_uri_request_get_uri(r), 0, refererof(a));
+        webkit_policy_decision_ignore(d);
+        g_idle_add(popupdrop, w);
+        return TRUE;
+    }
+    g_object_set_data(G_OBJECT(pv), "popup", pv);
+    popupshow(pv, w);
+    return FALSE;
 }
 
 static void popuptitle(GObject *o, GParamSpec *p, gpointer w) {
@@ -2480,7 +2543,7 @@ static void popuptitle(GObject *o, GParamSpec *p, gpointer w) {
 }
 
 /* new-window requests: a real click gets its own hweb process, a
- * scripted window.open gets an opener-linked popup in this one */
+ * scripted one a related view that popuppolicy() sorts out */
 static GtkWidget *create(WebKitWebView *v, WebKitNavigationAction *a, gpointer data) {
     GtkWidget *w, *pv;
     (void)data;
@@ -2491,15 +2554,16 @@ static GtkWidget *create(WebKitWebView *v, WebKitNavigationAction *a, gpointer d
     }
     pv = webkit_web_view_new_with_related_view(v);
     webkit_web_view_set_settings(WEBKIT_WEB_VIEW(pv), webkit_web_view_get_settings(v));
+    g_object_set_data_full(G_OBJECT(pv), "uri", g_strdup(webkit_uri_request_get_uri(webkit_navigation_action_get_request(a))), g_free);
     w = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-    gtk_window_set_default_size(GTK_WINDOW(w), 600, 700);
+    gtk_window_set_default_size(GTK_WINDOW(w), POPUPW, POPUPH);
     gtk_window_set_role(GTK_WINDOW(w), "popup");
     gtk_window_set_transient_for(GTK_WINDOW(w), GTK_WINDOW(win));
     gtk_container_add(GTK_CONTAINER(w), pv);
     g_signal_connect(pv, "ready-to-show", G_CALLBACK(popupready), w);
+    g_signal_connect(pv, "decide-policy", G_CALLBACK(popuppolicy), w);
     g_signal_connect(pv, "close", G_CALLBACK(popupclose), w);
     g_signal_connect(pv, "notify::title", G_CALLBACK(popuptitle), w);
-    ev("popup %s", webkit_uri_request_get_uri(webkit_navigation_action_get_request(a)));
     return pv;
 }
 

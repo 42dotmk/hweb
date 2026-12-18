@@ -215,10 +215,21 @@ as `result` events on stdout.
 - **New windows** — `t`/`T`, `F` hints, and clicks that ask for a new
   window (`target=_blank`, middle-click, ctrl+click) `spawn()` another
   `hweb` process (from the same directory as the running binary). A
-  *scripted* `window.open` instead gets an opener-linked popup in the
-  same process (`create()` in `hweb.c`: a bare webview, no status bar or
-  keymap, closes on `window.close()`), so OAuth popups can reach
-  `window.opener`/`postMessage` and hand their result back.
+  *scripted* new window (`window.open`, a hinted or script-clicked
+  `target=_blank` link) is sorted by whether the page asked for a window
+  size, as other browsers choose between popup and tab: with one
+  (`window.open(url, name, "width=500,height=600")`, what OAuth dialogs
+  do) it is an opener-linked popup in the same process (a bare webview,
+  no status bar or keymap, closes on `window.close()`), so it can reach
+  `window.opener`/`postMessage` and hand its result back; without one it
+  is a link in disguise and gets its own `hweb` process too, losing its
+  opener. `create()` cannot know yet, so it always returns a hidden
+  related view; `popupready()` reads the requested size (WebKit reports
+  our own `POPUPW`x`POPUPH` when the page gave none — the bar-visibility
+  properties do not tell) and `popuppolicy()` spawns-and-drops or shows
+  on the first navigation. A blank `window.open()` shows at once (it may
+  only ever be `document.write`n) and is converted if it then navigates;
+  form posts are never converted.
 - **Downloads** — a response whose mime type cannot be shown, a link with
   a `download` attribute (blob: urls included), `:download`, `<C-s>` (the
   page itself) and `gD` hints all become WebKit downloads, which
